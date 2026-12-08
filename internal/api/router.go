@@ -45,6 +45,8 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		api.POST("/nodes/:id/test", h.testSavedNode)
 		api.GET("/nodes/:id/detail", h.nodeDetail)
 		api.GET("/nodes/:id/stats", h.nodeStats)
+		// 采样器内存快照：页面初次打开即时渲染，后续指标走 SSE 推送。
+		api.GET("/nodes/:id/sampling", h.samplingSnapshot)
 
 		// 容器管理。
 		api.GET("/nodes/:id/containers", h.listContainers)

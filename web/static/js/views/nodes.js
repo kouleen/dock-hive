@@ -1,16 +1,13 @@
-// 节点管理视图：分组卡片、接入表单（本机/TLS/SSH）、连通测试、主机详情与资源轮询。
+// 节点管理视图：分组卡片、接入表单（本机/TLS/SSH）、连通测试、主机详情与资源指标。
 import { api } from '../api.js';
 import {
   openModal, confirmDialog, toast, escapeHTML, formatBytes,
   formatTime, meterLevel,
 } from '../ui.js';
-import { state, refreshNodes, onNodeStatus } from '../store.js';
+import { state, refreshNodes, onNodeStatus, onNodeStats } from '../store.js';
 
-let timer = null;
-let unsubscribe = null;
-let statsInflight = false;
-
-const STATS_INTERVAL = 5000;
+let unsubStatus = null;
+let unsubStats = null;
 
 export const nodesView = {
   async render(el) {
@@ -27,33 +24,18 @@ export const nodesView = {
     document.getElementById('btnAddNode').onclick = () => nodeForm(null);
     await paint();
 
-    // 在线节点每 5s 刷新资源指标；自调度 + inflight 守卫，SSH 慢节点上避免请求堆积。
-    scheduleStats();
-    unsubscribe = onNodeStatus(() => paint());
+    // 资源指标改由后台采样器经 SSE 推送：初次打开读一次内存快照即时渲染，
+    // 之后 node_stats 事件到达时只原地更新对应卡片，不再前端定时轮询。
+    unsubStatus = onNodeStatus(() => paint());
+    unsubStats = onNodeStats(handleNodeStats);
     return () => {
-      clearTimeout(timer);
-      unsubscribe?.();
+      unsubStatus?.();
+      unsubStats?.();
+      unsubStatus = null;
+      unsubStats = null;
     };
   },
 };
-
-function scheduleStats() {
-  timer = setTimeout(pollStats, STATS_INTERVAL);
-}
-
-async function pollStats() {
-  if (statsInflight) {
-    scheduleStats();
-    return;
-  }
-  statsInflight = true;
-  try {
-    await paintStats();
-  } finally {
-    statsInflight = false;
-    scheduleStats();
-  }
-}
 
 async function paint() {
   const wrap = document.getElementById('nodeGroups');
@@ -124,24 +106,39 @@ function cardHTML(n) {
   </div>`;
 }
 
+// paintStats 仅在卡片（重）渲染后执行一次：读采样器内存快照做即时填充。
+// 后续更新由 handleNodeStats 接收 SSE 事件原地完成，这里不再周期性发请求。
 async function paintStats() {
   await Promise.allSettled(state.nodes.filter((n) => n.status === 'online').map(async (n) => {
     const box = document.getElementById(`stats-${n.id}`);
     if (!box) return;
     try {
-      const s = await api.get(`/nodes/${n.id}/stats`);
-      box.innerHTML = `
-        ${meterLine('CPU', s.cpu_percent, s.cpu_percent.toFixed(1) + '%')}
-        ${meterLine('内存', s.mem_percent, `${formatBytes(s.mem_usage)} / ${formatBytes(s.mem_total)}`)}
-        <div class="meter-line"><span>磁盘</span><span class="meter"><i style="width:100%"></i></span>
-          <span>${formatBytes(s.docker_data_usage)} 占用</span></div>
-        <div class="muted" style="font-size:12px;margin-top:4px">
-          容器 ${s.container_count} 个 · 运行 ${s.running_count} 个
-        </div>`;
+      const snap = await api.get(`/nodes/${n.id}/sampling`);
+      if (snap?.node_stats) box.innerHTML = nodeStatsHTML(snap.node_stats);
+      // 快照尚未生成时保留卡片里的「资源指标采集中…」占位，等 SSE 推送即可。
     } catch {
-      box.innerHTML = '<div class="muted" style="font-size:12px">资源指标暂不可用</div>';
+      /* 忽略快照读取失败，下一条 node_stats 事件会补上 */
     }
   }));
+}
+
+// handleNodeStats 接收后台推送的节点指标，只更新对应卡片，避免整表重渲染。
+function handleNodeStats(payload) {
+  if (!payload || !payload.stats) return;
+  const box = document.getElementById(`stats-${payload.node_id}`);
+  if (!box) return;
+  box.innerHTML = nodeStatsHTML(payload.stats);
+}
+
+function nodeStatsHTML(s) {
+  return `
+    ${meterLine('CPU', s.cpu_percent, s.cpu_percent.toFixed(1) + '%')}
+    ${meterLine('内存', s.mem_percent, `${formatBytes(s.mem_usage)} / ${formatBytes(s.mem_total)}`)}
+    <div class="meter-line"><span>磁盘</span><span class="meter"><i style="width:100%"></i></span>
+      <span>${formatBytes(s.docker_data_usage)} 占用</span></div>
+    <div class="muted" style="font-size:12px;margin-top:4px">
+      容器 ${s.container_count} 个 · 运行 ${s.running_count} 个
+    </div>`;
 }
 
 function meterLine(label, percent, text) {

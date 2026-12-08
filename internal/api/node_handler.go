@@ -155,3 +155,19 @@ func (h *Handler) nodeStats(c *gin.Context) {
 	}
 	ok(c, stats)
 }
+
+// samplingSnapshot 返回后台采样器内存中该节点最近一次采样（节点汇总 + 容器明细）。
+// 页面初次打开先读快照即时渲染，后续由 SSE 推送增量更新，无需轮询等待。
+// 尚未采到数据时各字段为 null/零时间，前端据此显示「采集中」占位。
+func (h *Handler) samplingSnapshot(c *gin.Context) {
+	id, valid := parseNodeID(c)
+	if !valid {
+		return
+	}
+	nodeStats, containerStats, sampledAt := h.svc.Snapshot(id)
+	ok(c, gin.H{
+		"node_stats":      nodeStats,
+		"container_stats": containerStats,
+		"sampled_at":      sampledAt,
+	})
+}

@@ -5,7 +5,7 @@
 //   - tcp:   Docker Remote API 明文 TCP（2375，无认证，仅限可信内网）
 //   - tls:   Docker Remote API over TLS（2376）
 //   - ssh:   SSH 隧道转发远端 unix socket，隧道之上复用同一套 Docker SDK，
-//            因此流式日志、exec、stats、build 等能力与 TLS 方式完全对等。
+//     因此流式日志、exec、stats、build 等能力与 TLS 方式完全对等。
 package dockclient
 
 import (
@@ -26,6 +26,15 @@ import (
 )
 
 const defaultSocketPath = "/var/run/docker.sock"
+
+const (
+	// sshIdleConnsPerHost 调大 SSH 隧道内到远端 unix socket 的 idle 连接池。
+	// Docker SDK 默认 MaxIdleConnsPerHost 取 Go 零值（每主机仅保留 2 条 idle 连接），
+	// 并发采样时超出的连接每次都要在 SSH 上重新 open channel，公网 RTT 下批量请求被明显拖慢。
+	sshIdleConnsPerHost = 16
+	sshMaxIdleConns     = 32
+	sshIdleConnTimeout  = 90 * time.Second
+)
 
 // built 保存一次构建产物：Docker SDK 客户端与可选的 SSH 底层连接。
 type built struct {
@@ -154,12 +163,43 @@ func buildSSH(ctx context.Context, n *model.Node, dialTimeout time.Duration) (*b
 	}
 	// 每个 Docker HTTP 请求都会经拨号器在 SSH 通道内新建一条到远端 unix socket 的连接，
 	// 与官方 docker CLI 的 ssh:// 支持原理一致，断线后由 SDK 重新拨号即可恢复。
+	// ssh.Client.Dial 不接受 context 也没有超时，这里用 goroutine+select 包装，
+	// 使拨号同时受请求 ctx 取消和 dialTimeout 兜底约束，避免远端 socket 卡住时请求无限挂起。
+	sshDial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+		type dialResult struct {
+			conn net.Conn
+			err  error
+		}
+		ch := make(chan dialResult, 1)
+		go func() {
+			c, e := sshClient.Dial("unix", socket)
+			ch <- dialResult{conn: c, err: e}
+		}()
+		select {
+		case <-dialCtx.Done():
+			return nil, dialCtx.Err()
+		case r := <-ch:
+			return r.conn, r.err
+		}
+	}
+	// 显式调大单 host 连接池并关闭压缩（与 SDK 的 unix transport 行为对齐），
+	// 让隧道内连接复用，减少批量 stats 时反复 open SSH channel 的开销。
+	transport := &http.Transport{
+		DialContext:         sshDial,
+		DisableCompression:  true,
+		MaxIdleConns:        sshMaxIdleConns,
+		MaxIdleConnsPerHost: sshIdleConnsPerHost,
+		IdleConnTimeout:     sshIdleConnTimeout,
+	}
 	cli, err := client.NewClientWithOpts(
 		client.WithHost("unix://"+socket),
 		client.WithAPIVersionNegotiation(),
-		client.WithDialContext(func(_ context.Context, _, _ string) (net.Conn, error) {
-			return sshClient.Dial("unix", socket)
-		}),
+		client.WithHTTPClient(&http.Client{Transport: transport}),
+		// WithHost 的 ConfigureTransport 会把 DialContext 重置为普通 unix 拨号，
+		// 必须在其后用 WithDialContext 覆盖回 SSH 隧道拨号。
+		client.WithDialContext(sshDial),
 	)
 	if err != nil {
 		_ = sshClient.Close()

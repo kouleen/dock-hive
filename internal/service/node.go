@@ -2,13 +2,8 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
-
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/container"
 
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/model"
@@ -161,68 +156,18 @@ func (s *Service) HostDetail(ctx context.Context, id uint) (*HostDetail, error) 
 	return detail, nil
 }
 
-// NodeStats 汇总节点级资源占用。
+// NodeStats 汇总节点级资源占用。采样逻辑统一收敛到 SampleNode，
+// 与后台采样器共用同一份 Info + StatsBatch + DiskUsage 实现，避免行为分叉。
 func (s *Service) NodeStats(ctx context.Context, id uint) (*dockclient.NodeStats, error) {
 	n, err := s.GetNode(id)
 	if err != nil {
 		return nil, err
 	}
-	cli, err := s.manager.Get(ctx, n)
+	sample, err := s.SampleNode(ctx, n)
 	if err != nil {
 		return nil, err
 	}
-	info, err := cli.Info(ctx)
-	if err != nil {
-		return nil, err
-	}
-	stats := &dockclient.NodeStats{
-		MemTotal:       info.MemTotal,
-		ContainerCount: info.Containers,
-		RunningCount:   info.ContainersRunning,
-		SampledAt:      time.Now(),
-	}
-	// Docker v28 的 Info 已移除主机空闲内存字段，节点内存口径改为
-	//「全部运行中容器的内存占用之和 / 主机内存总量」，与 CPU 采样在同一循环完成。
-	containers, err := cli.ContainerList(ctx, container.ListOptions{All: false})
-	if err == nil {
-		var cpuSum float64
-		var memSum int64
-		for _, c := range containers {
-			resp, err := cli.ContainerStats(ctx, c.ID, false)
-			if err != nil {
-				continue
-			}
-			var sample container.StatsResponse
-			decErr := json.NewDecoder(resp.Body).Decode(&sample)
-			_ = resp.Body.Close()
-			if decErr != nil {
-				continue
-			}
-			parsed := dockclient.ParseStats(sample)
-			cpuSum += parsed.CPUPercent
-			memSum += parsed.MemUsage
-		}
-		stats.CPUPercent = cpuSum
-		stats.MemUsage = memSum
-		if info.MemTotal > 0 {
-			stats.MemPercent = float64(memSum) / float64(info.MemTotal) * 100
-		}
-	}
-
-	// Docker 数据目录占用：镜像层 + 构建缓存 + 卷（空 Types 表示返回全部类型）。
-	if usage, err := cli.DiskUsage(ctx, types.DiskUsageOptions{}); err == nil {
-		total := usage.LayersSize
-		for _, bc := range usage.BuildCache {
-			total += bc.Size
-		}
-		for _, v := range usage.Volumes {
-			if v.UsageData != nil {
-				total += v.UsageData.Size
-			}
-		}
-		stats.DockerDataUsage = total
-	}
-	return stats, nil
+	return sample.NodeStats, nil
 }
 
 func validateNode(n *model.Node) error {

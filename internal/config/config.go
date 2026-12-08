@@ -19,20 +19,47 @@ type Config struct {
 	NodeDialTimeout time.Duration
 	// StatsSampleInterval 容器 CPU 采样窗口。
 	StatsSampleInterval time.Duration
+	// SampleInterval 后台采样器节奏：每隔多久对全部在线节点采样一次资源指标，
+	// 结果写入内存缓存并经 SSE 广播，取代前端每 5s 的 HTTP 轮询。
+	SampleInterval time.Duration
 	// StatsTimeout 单节点整批容器资源采样的总超时，防止 SSH 慢节点上请求长期挂起堆积。
 	StatsTimeout time.Duration
+	// HeartbeatFailThreshold 节点连续心跳失败多少次后才判定离线并销毁底层连接。
+	// 设为 >1 可吸收单次网络抖动，避免一次 Ping 超时就触发昂贵的 SSH 重新握手。
+	HeartbeatFailThreshold int
 }
 
 // Load 从环境变量读取配置，缺省时使用内置默认值。
 func Load() *Config {
 	return &Config{
-		HTTPAddr:            getenv("DOCKHIVE_HTTP_ADDR", ":8080"),
-		DBPath:              getenv("DOCKHIVE_DB_PATH", "./dockhive.db"),
-		HeartbeatInterval:   getdur("DOCKHIVE_HEARTBEAT_INTERVAL", 15*time.Second),
-		NodeDialTimeout:     getdur("DOCKHIVE_NODE_DIAL_TIMEOUT", 8*time.Second),
-		StatsSampleInterval: getdur("DOCKHIVE_STATS_SAMPLE_INTERVAL", time.Second),
-		StatsTimeout:        getdur("DOCKHIVE_STATS_TIMEOUT", 10*time.Second),
+		HTTPAddr:               getenv("DOCKHIVE_HTTP_ADDR", ":8080"),
+		DBPath:                 getenv("DOCKHIVE_DB_PATH", "./dockhive.db"),
+		HeartbeatInterval:      getdur("DOCKHIVE_HEARTBEAT_INTERVAL", 15*time.Second),
+		NodeDialTimeout:        getdur("DOCKHIVE_NODE_DIAL_TIMEOUT", 8*time.Second),
+		StatsSampleInterval:    getdur("DOCKHIVE_STATS_SAMPLE_INTERVAL", time.Second),
+		SampleInterval:         loadSampleInterval(),
+		StatsTimeout:           getdur("DOCKHIVE_STATS_TIMEOUT", 10*time.Second),
+		HeartbeatFailThreshold: loadFailThreshold(),
 	}
+}
+
+// loadFailThreshold 读取心跳失败阈值，非法值（<1）回退到默认 2。
+func loadFailThreshold() int {
+	const defaultThreshold = 2
+	if n := getint("DOCKHIVE_HEARTBEAT_FAIL_THRESHOLD", defaultThreshold); n >= 1 {
+		return n
+	}
+	return defaultThreshold
+}
+
+// loadSampleInterval 读取后台采样节奏，缺失或非正时长回退到默认 5s，
+// 避免配置成 0/负数导致采样器忙等空转。
+func loadSampleInterval() time.Duration {
+	const defaultInterval = 5 * time.Second
+	if d := getdur("DOCKHIVE_SAMPLE_INTERVAL", defaultInterval); d > 0 {
+		return d
+	}
+	return defaultInterval
 }
 
 func getenv(key, def string) string {

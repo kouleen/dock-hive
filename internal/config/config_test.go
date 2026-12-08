@@ -50,3 +50,43 @@ func TestLoadBadDurationFallsBack(t *testing.T) {
 		t.Fatalf("非法时长应回退默认值, got %v", cfg.HeartbeatInterval)
 	}
 }
+
+func TestHeartbeatFailThreshold(t *testing.T) {
+	t.Setenv("DOCKHIVE_HEARTBEAT_FAIL_THRESHOLD", "")
+	if got := Load().HeartbeatFailThreshold; got != 2 {
+		t.Fatalf("默认失败阈值 = %d, want 2", got)
+	}
+
+	t.Setenv("DOCKHIVE_HEARTBEAT_FAIL_THRESHOLD", "3")
+	if got := Load().HeartbeatFailThreshold; got != 3 {
+		t.Fatalf("环境变量覆盖失败阈值 = %d, want 3", got)
+	}
+
+	// 0 或负数会让节点永远无法判离线或一次失败即判，必须回退到默认值。
+	for _, bad := range []string{"0", "-1", "abc"} {
+		t.Setenv("DOCKHIVE_HEARTBEAT_FAIL_THRESHOLD", bad)
+		if got := Load().HeartbeatFailThreshold; got != 2 {
+			t.Fatalf("非法阈值 %q 应回退默认 2, got %d", bad, got)
+		}
+	}
+}
+
+func TestSampleInterval(t *testing.T) {
+	t.Setenv("DOCKHIVE_SAMPLE_INTERVAL", "")
+	if got := Load().SampleInterval; got != 5*time.Second {
+		t.Fatalf("默认采样间隔 = %v, want 5s", got)
+	}
+
+	t.Setenv("DOCKHIVE_SAMPLE_INTERVAL", "2s")
+	if got := Load().SampleInterval; got != 2*time.Second {
+		t.Fatalf("环境变量覆盖采样间隔 = %v, want 2s", got)
+	}
+
+	// 0/负数/非法时长会让采样器忙等或无法解析，必须回退默认 5s。
+	for _, bad := range []string{"0s", "-3s", "nope"} {
+		t.Setenv("DOCKHIVE_SAMPLE_INTERVAL", bad)
+		if got := Load().SampleInterval; got != 5*time.Second {
+			t.Fatalf("非法采样间隔 %q 应回退 5s, got %v", bad, got)
+		}
+	}
+}

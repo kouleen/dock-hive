@@ -26,6 +26,12 @@ export function connectSSE(handlers) {
     es.addEventListener('notify', (e) => {
       handlers.notify?.(JSON.parse(e.data));
     });
+    es.addEventListener('node_stats', (e) => {
+      handlers.nodeStats?.(JSON.parse(e.data));
+    });
+    es.addEventListener('container_stats', (e) => {
+      handlers.containerStats?.(JSON.parse(e.data));
+    });
     es.onerror = () => {
       setOnline(false);
       es.close();

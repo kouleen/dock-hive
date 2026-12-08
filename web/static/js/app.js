@@ -4,6 +4,7 @@ import { connectSSE } from './sse.js';
 import { toast } from './ui.js';
 import {
   state, refreshNodes, setCurrentNode, emitNodeStatus, emitAudit,
+  emitNodeStats, emitContainerStats,
 } from './store.js';
 import { nodesView } from './views/nodes.js';
 import { containersView } from './views/containers.js';
@@ -103,6 +104,8 @@ function bindSSE() {
     audit: (record) => {
       emitAudit(record);
     },
+    nodeStats: (payload) => emitNodeStats(payload),
+    containerStats: (payload) => emitContainerStats(payload),
     notify: (msg) => toast(msg.message || '通知', msg.level || 'info'),
   });
 }

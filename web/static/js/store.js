@@ -8,6 +8,8 @@ export const state = {
 
 const nodeStatusListeners = [];
 const auditListeners = [];
+const nodeStatsListeners = [];
+const containerStatsListeners = [];
 
 export function onNodeStatus(fn) {
   nodeStatusListeners.push(fn);
@@ -25,6 +27,24 @@ export function onAudit(fn) {
   };
 }
 
+// onNodeStats 订阅后台采样器推送的节点级指标，载荷为 {node_id, stats}。
+export function onNodeStats(fn) {
+  nodeStatsListeners.push(fn);
+  return () => {
+    const i = nodeStatsListeners.indexOf(fn);
+    if (i >= 0) nodeStatsListeners.splice(i, 1);
+  };
+}
+
+// onContainerStats 订阅某节点全部运行容器的指标，载荷为 {node_id, sampled_at, stats}。
+export function onContainerStats(fn) {
+  containerStatsListeners.push(fn);
+  return () => {
+    const i = containerStatsListeners.indexOf(fn);
+    if (i >= 0) containerStatsListeners.splice(i, 1);
+  };
+}
+
 export function emitNodeStatus(node) {
   const idx = state.nodes.findIndex((n) => n.id === node.id);
   if (idx >= 0) state.nodes[idx] = node;
@@ -34,6 +54,14 @@ export function emitNodeStatus(node) {
 
 export function emitAudit(record) {
   auditListeners.forEach((fn) => fn(record));
+}
+
+export function emitNodeStats(payload) {
+  nodeStatsListeners.forEach((fn) => fn(payload));
+}
+
+export function emitContainerStats(payload) {
+  containerStatsListeners.forEach((fn) => fn(payload));
 }
 
 export async function refreshNodes() {

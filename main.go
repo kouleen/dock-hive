@@ -16,6 +16,7 @@ import (
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/event"
 	"github.com/kouleen/dock-hive/internal/monitor"
+	"github.com/kouleen/dock-hive/internal/sampler"
 	"github.com/kouleen/dock-hive/internal/service"
 	"github.com/kouleen/dock-hive/internal/store"
 )
@@ -39,6 +40,11 @@ func main() {
 
 	mon := monitor.New(cfg, st, mgr, broker)
 	go mon.Run(rootCtx)
+
+	// 后台资源采样器：定时采样在线节点 → 内存缓存 → SSE 广播，替代前端 stats 轮询。
+	smp := sampler.New(cfg, st, svc, broker)
+	svc.SetSnapshotProvider(smp)
+	go smp.Run(rootCtx)
 
 	handler := api.NewHandler(svc)
 	router, err := handler.NewRouter()

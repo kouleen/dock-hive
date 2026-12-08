@@ -4,14 +4,13 @@ import {
   openModal, confirmDialog, toast, escapeHTML, formatBytes,
   formatTime, downloadText,
 } from '../ui.js';
-import { state, currentNode } from '../store.js';
+import { currentNode, onContainerStats } from '../store.js';
 
-let timer = null;
-let inflight = false;
+let unsubStats = null;
+let statsNodeId = null;
+let latestStats = {};
 let keyword = '';
 let showAll = true;
-
-const POLL_INTERVAL = 5000;
 
 // stripAnsi 去除终端 ANSI 转义序列（颜色/光标控制等），避免日志里出现 [0m、[1;34m 之类的裸码。
 const ANSI_PATTERN = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -53,31 +52,34 @@ export const containersView = {
     };
     document.getElementById('btnRefresh').onclick = load;
 
+    // 指标改由后台采样器经 SSE 推送：先订阅防止种子快照与首条推送之间出现空档，
+    // 再读一次内存快照即时填充；结构列表仍按需 load()，彻底移除 stats 定时轮询。
+    statsNodeId = node.id;
+    latestStats = {};
+    unsubStats = onContainerStats(handleContainerStats);
+    await seedSnapshot(node.id);
     await load();
-    schedulePoll();
-    return () => clearTimeout(timer);
+    return () => {
+      unsubStats?.();
+      unsubStats = null;
+    };
   },
 };
 
-// schedulePoll/pollTick 用自调度 setTimeout 取代 setInterval：
-// SSH 慢节点上一次采样可能超过 5s，setInterval 会无视未完成的请求继续发新请求，
-// 导致 stats 请求堆积（Network 面板可见大量“待处理”）。inflight 守卫保证同一时刻只有一次采样。
-function schedulePoll() {
-  timer = setTimeout(pollTick, POLL_INTERVAL);
+// seedSnapshot 读取采样器内存快照作为首屏数据，没有缓存时静默等待 SSE 首推。
+async function seedSnapshot(nodeId) {
+  try {
+    const snap = await api.get(`/nodes/${nodeId}/sampling`);
+    if (snap?.container_stats) latestStats = snap.container_stats;
+  } catch { /* 尚无快照，忽略 */ }
 }
 
-async function pollTick() {
-  if (inflight) {
-    schedulePoll();
-    return;
-  }
-  inflight = true;
-  try {
-    await load();
-  } finally {
-    inflight = false;
-    schedulePoll();
-  }
+// handleContainerStats 接收后台推送的当前节点容器指标，只原地刷新数字单元格，
+// 不重建整张表，避免打断操作与滚动位置。
+function handleContainerStats(payload) {
+  if (!payload || payload.node_id !== statsNodeId) return;
+  latestStats = payload.stats || {};
+  paintStatsCells();
 }
 
 function emptyNodeHTML() {
@@ -91,11 +93,9 @@ async function load() {
   const box = document.getElementById('containerTable');
   if (!node || !box) return;
   try {
-    const [containers, statsMap] = await Promise.all([
-      api.get(`/nodes/${node.id}/containers?all=${showAll}`),
-      api.get(`/nodes/${node.id}/containers/stats`).catch(() => ({})),
-    ]);
-    containers.forEach((c) => { c.stats = statsMap[c.id] || null; });
+    // 只拉容器结构（单次轻量请求）；资源指标来自 SSE 维护的 latestStats，不再随列表轮询。
+    const containers = await api.get(`/nodes/${node.id}/containers?all=${showAll}`);
+    containers.forEach((c) => { c.stats = latestStats[c.id] || null; });
     const filtered = keyword
       ? containers.filter((c) =>
         c.name.includes(keyword) || c.image.includes(keyword) || c.id.includes(keyword))
@@ -113,6 +113,22 @@ async function load() {
   }
 }
 
+// paintStatsCells 用 latestStats 原地刷新当前表格里的指标单元格。
+// 单元格带 data-stat + data-cid 锚点，只更新文本、不重建 DOM；
+// 已被过滤掉或已删除的容器查不到锚点，自然跳过。
+function paintStatsCells() {
+  const box = document.getElementById('containerTable');
+  if (!box) return;
+  Object.entries(latestStats).forEach(([cid, s]) => {
+    const cpu = box.querySelector(`[data-stat="cpu"][data-cid="${cid}"]`);
+    if (cpu) cpu.textContent = s.cpu_percent.toFixed(1) + '%';
+    const mem = box.querySelector(`[data-stat="mem"][data-cid="${cid}"]`);
+    if (mem) mem.textContent = `${formatBytes(s.mem_usage)} / ${s.mem_percent.toFixed(1)}%`;
+    const net = box.querySelector(`[data-stat="net"][data-cid="${cid}"]`);
+    if (net) net.textContent = `↓${formatBytes(s.network_rx)} ↑${formatBytes(s.network_tx)}`;
+  });
+}
+
 function tableHTML(rows) {
   return `
   <table class="data">
@@ -128,9 +144,9 @@ function tableHTML(rows) {
           <td data-label="状态"><span class="badge ${escapeHTML(c.state)}">${escapeHTML(c.status)}</span></td>
           <td data-label="镜像">${escapeHTML(c.image)}</td>
           <td data-label="端口" class="mono">${escapeHTML(portText(c.ports))}</td>
-          <td data-label="CPU">${s ? s.cpu_percent.toFixed(1) + '%' : '-'}</td>
-          <td data-label="内存">${s ? formatBytes(s.mem_usage) + ' / ' + s.mem_percent.toFixed(1) + '%' : '-'}</td>
-          <td data-label="网络 I/O">${s ? '↓' + formatBytes(s.network_rx) + ' ↑' + formatBytes(s.network_tx) : '-'}</td>
+          <td data-label="CPU" data-stat="cpu" data-cid="${c.id}">${s ? s.cpu_percent.toFixed(1) + '%' : '-'}</td>
+          <td data-label="内存" data-stat="mem" data-cid="${c.id}">${s ? formatBytes(s.mem_usage) + ' / ' + s.mem_percent.toFixed(1) + '%' : '-'}</td>
+          <td data-label="网络 I/O" data-stat="net" data-cid="${c.id}">${s ? '↓' + formatBytes(s.network_rx) + ' ↑' + formatBytes(s.network_tx) : '-'}</td>
           <td data-label="创建时间">${formatTime(c.created_at)}</td>
           <td data-label="操作" class="actions-cell">
             <div class="actions">

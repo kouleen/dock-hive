@@ -15,6 +15,10 @@ const (
 	TypeNotify = "notify"
 	// TypeAudit 审计事件，驱动审计视图自动刷新。
 	TypeAudit = "audit"
+	// TypeNodeStats 后台采样器推送的节点级资源指标（CPU/内存/磁盘/容器数）。
+	TypeNodeStats = "node_stats"
+	// TypeContainerStats 后台采样器推送的单节点全部运行容器资源指标。
+	TypeContainerStats = "container_stats"
 )
 
 // Event 推送给浏览器的一条 SSE 消息。

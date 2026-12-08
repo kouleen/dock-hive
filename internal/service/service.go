@@ -2,6 +2,8 @@
 package service
 
 import (
+	"time"
+
 	"github.com/kouleen/dock-hive/internal/config"
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/event"
@@ -11,10 +13,11 @@ import (
 
 // Service 聚合全部业务依赖。
 type Service struct {
-	cfg     *config.Config
-	store   *store.Store
-	manager *dockclient.Manager
-	broker  *event.Broker
+	cfg       *config.Config
+	store     *store.Store
+	manager   *dockclient.Manager
+	broker    *event.Broker
+	snapshots SnapshotProvider
 }
 
 // New 创建业务服务。
@@ -30,6 +33,17 @@ func (s *Service) Store() *store.Store { return s.store }
 
 // Broker 暴露事件总线。
 func (s *Service) Broker() *event.Broker { return s.broker }
+
+// SetSnapshotProvider 注入后台采样器，使 HTTP 层能读取内存中的最近一次采样。
+func (s *Service) SetSnapshotProvider(p SnapshotProvider) { s.snapshots = p }
+
+// Snapshot 返回某节点内存缓存的最近一次采样；未接入采样器或尚无数据时返回零值。
+func (s *Service) Snapshot(nodeID uint) (*dockclient.NodeStats, map[string]*dockclient.ContainerStats, time.Time) {
+	if s.snapshots == nil {
+		return nil, nil, time.Time{}
+	}
+	return s.snapshots.Snapshot(nodeID)
+}
 
 // recordAudit 写入一条审计日志并广播审计事件；审计自身失败不阻断主流程。
 func (s *Service) recordAudit(nodeID uint, nodeName, resourceType, resourceName, action, detail string, err error) {
