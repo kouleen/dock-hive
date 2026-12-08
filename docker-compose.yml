@@ -1,0 +1,13 @@
+services:
+  docker-hive:
+    image: ghcr.io/kouleen/docker-hive:latest
+    container_name: docker-hive
+    volumes:
+      - /usr/bin/docker:/usr/bin/docker:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+
+networks:
+  etcd-internal:
+    external: true
+  redis-internal:
+    external: true

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>DockHive · 多机 Docker 管理面板</title>
+  <link rel="stylesheet" href="/css/app.css" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <span class="brand-logo">⛴</span>
+        <span class="brand-name">DockHive</span>
+      </div>
+      <nav class="nav" id="nav"></nav>
+      <div class="sidebar-footer">
+        <span class="sse-dot" id="sseDot" title="实时连接状态"></span>
+        <span id="sseText">实时连接中…</span>
+      </div>
+    </aside>
+    <div class="sidebar-mask" id="sidebarMask"></div>
+
+    <main class="main">
+      <header class="topbar">
+        <button class="icon-btn menu-toggle" id="menuToggle" aria-label="菜单">☰</button>
+        <div class="topbar-title" id="pageTitle">节点管理</div>
+        <div class="topbar-right">
+          <label class="node-picker">
+            <span class="node-picker-label">节点</span>
+            <select id="globalNodeSelect"></select>
+          </label>
+        </div>
+      </header>
+      <section class="content" id="content">
+        <div class="loading">加载中…</div>
+      </section>
+    </main>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toastRoot" class="toast-root"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+# 运行时数据（SQLite）
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# 编译产物
+/dock-hive
+/dist/
+
+# 本地环境
+.env
+.DS_Store
