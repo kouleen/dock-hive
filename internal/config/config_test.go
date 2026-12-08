@@ -25,9 +25,21 @@ func TestLoadEnvOverride(t *testing.T) {
 	t.Setenv("DOCKHIVE_HTTP_ADDR", ":9999")
 	t.Setenv("DOCKHIVE_DB_PATH", "/tmp/x.db")
 	t.Setenv("DOCKHIVE_HEARTBEAT_INTERVAL", "7s")
+	t.Setenv("DOCKHIVE_STATS_TIMEOUT", "3s")
 	cfg := Load()
 	if cfg.HTTPAddr != ":9999" || cfg.DBPath != "/tmp/x.db" || cfg.HeartbeatInterval != 7*time.Second {
 		t.Fatalf("环境变量覆盖未生效: %+v", cfg)
+	}
+	if cfg.StatsTimeout != 3*time.Second {
+		t.Fatalf("StatsTimeout 覆盖未生效: %v", cfg.StatsTimeout)
+	}
+}
+
+func TestStatsTimeoutDefault(t *testing.T) {
+	t.Setenv("DOCKHIVE_STATS_TIMEOUT", "")
+	cfg := Load()
+	if cfg.StatsTimeout != 10*time.Second {
+		t.Fatalf("StatsTimeout 默认值 = %v, want 10s", cfg.StatsTimeout)
 	}
 }
 

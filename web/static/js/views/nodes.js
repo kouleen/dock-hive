@@ -8,6 +8,9 @@ import { state, refreshNodes, onNodeStatus } from '../store.js';
 
 let timer = null;
 let unsubscribe = null;
+let statsInflight = false;
+
+const STATS_INTERVAL = 5000;
 
 export const nodesView = {
   async render(el) {
@@ -24,15 +27,33 @@ export const nodesView = {
     document.getElementById('btnAddNode').onclick = () => nodeForm(null);
     await paint();
 
-    // 在线节点每 5s 刷新资源指标。
-    timer = setInterval(paintStats, 5000);
+    // 在线节点每 5s 刷新资源指标；自调度 + inflight 守卫，SSH 慢节点上避免请求堆积。
+    scheduleStats();
     unsubscribe = onNodeStatus(() => paint());
     return () => {
-      clearInterval(timer);
+      clearTimeout(timer);
       unsubscribe?.();
     };
   },
 };
+
+function scheduleStats() {
+  timer = setTimeout(pollStats, STATS_INTERVAL);
+}
+
+async function pollStats() {
+  if (statsInflight) {
+    scheduleStats();
+    return;
+  }
+  statsInflight = true;
+  try {
+    await paintStats();
+  } finally {
+    statsInflight = false;
+    scheduleStats();
+  }
+}
 
 async function paint() {
   const wrap = document.getElementById('nodeGroups');

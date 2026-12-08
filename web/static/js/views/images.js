@@ -118,53 +118,96 @@ function openPull() {
   body.innerHTML = `
     <label class="field"><span>镜像名<span class="hint">支持私有仓库地址，例如 registry.example.com/app/api:v1.2</span></span>
       <input id="pullRef" placeholder="nginx:1.27" value=""/></label>
-    <div id="pullProgress"></div>`;
+    <div id="pullProgress" style="max-height:46vh;overflow:auto;margin-top:8px"></div>`;
   const footer = document.createElement('div');
   footer.style.display = 'flex';
   footer.style.gap = '10px';
   footer.innerHTML = `
     <button class="btn" data-act="cancel">关闭</button>
     <button class="btn btn-primary" data-act="pull">开始拉取</button>`;
-  const modal = openModal({ title: '拉取镜像', body, footer });
-  const progress = body.querySelector('#pullProgress');
 
-  const write = (text, color) => {
-    const div = document.createElement('div');
-    div.className = 'mono';
-    div.style.cssText = `font-size:12px;margin-top:6px;color:${color || 'var(--text-2)'};white-space:pre-wrap`;
-    div.textContent = text;
-    progress.appendChild(div);
+  let abortCtrl = null;
+  const modal = openModal({
+    title: '拉取镜像',
+    body,
+    footer,
+    onClose: () => abortCtrl?.abort(), // 弹窗关掉即断开拉取流，避免请求在后台悬挂
+  });
+  const progress = body.querySelector('#pullProgress');
+  const cancelBtn = footer.querySelector('[data-act=cancel]');
+  const pullBtn = footer.querySelector('[data-act=pull]');
+
+  // Docker 对每个 layer 高频推送 Downloading/Extracting 进度，同一 layer 必须原地更新一行，
+  // 否则每条都 append 会让 DOM 无限增长、界面刷屏；无 id 的全局状态合并到顶部单行。
+  const layerRows = new Map();
+  let statusRow = null;
+  const renderMsg = (msg) => {
+    if (msg.id) {
+      let row = layerRows.get(msg.id);
+      if (!row) {
+        row = document.createElement('div');
+        row.className = 'mono';
+        row.style.cssText = 'font-size:12px;margin-top:4px;white-space:pre-wrap';
+        progress.appendChild(row);
+        layerRows.set(msg.id, row);
+      }
+      const finished = /complete|exists|already/i.test(msg.status || '');
+      row.style.color = finished ? 'var(--green)' : 'var(--text-2)';
+      row.textContent = [msg.id.slice(0, 12), msg.status, msg.progress].filter(Boolean).join(' | ');
+    } else if (msg.status) {
+      if (!statusRow) {
+        statusRow = document.createElement('div');
+        statusRow.className = 'mono';
+        statusRow.style.cssText = 'font-size:12px;margin-top:4px;color:var(--primary)';
+        progress.prepend(statusRow);
+      }
+      statusRow.textContent = msg.status;
+    }
     progress.scrollTop = progress.scrollHeight;
   };
 
-  footer.querySelector('[data-act=cancel]').onclick = modal.close;
-  footer.querySelector('[data-act=pull]').onclick = async () => {
+  cancelBtn.onclick = () => {
+    if (abortCtrl) abortCtrl.abort();
+    else modal.close();
+  };
+
+  pullBtn.onclick = async () => {
     const reference = body.querySelector('#pullRef').value.trim();
     if (!reference) return toast('请输入镜像名', 'error');
-    const btn = footer.querySelector('[data-act=pull]');
-    btn.disabled = true;
+    abortCtrl = new AbortController();
+    pullBtn.disabled = true;
+    cancelBtn.textContent = '取消拉取';
     progress.innerHTML = '';
-    write('开始拉取 ' + reference + ' …');
+    layerRows.clear();
+    statusRow = null;
+    renderMsg({ status: '开始拉取 ' + reference + ' …' });
     try {
-      await streamPull(node.id, reference, write);
-      write('✓ 拉取完成', 'var(--green)');
+      await streamPull(node.id, reference, renderMsg, abortCtrl.signal);
+      renderMsg({ status: '✓ 拉取完成' });
       toast('镜像拉取成功', 'success');
       load();
     } catch (err) {
-      write('✗ ' + err.message, 'var(--red)');
-      toast(err.message, 'error', 5000);
+      if (err.name === 'AbortError') {
+        renderMsg({ status: '已取消拉取' });
+      } else {
+        renderMsg({ status: '✗ ' + err.message });
+        toast(err.message, 'error', 5000);
+      }
     } finally {
-      btn.disabled = false;
+      abortCtrl = null;
+      pullBtn.disabled = false;
+      cancelBtn.textContent = '关闭';
     }
   };
 }
 
-// streamPull 读取 POST 返回的 SSE 风格帧并逐行回调进度。
-async function streamPull(nodeID, reference, write) {
+// streamPull 读取 POST 返回的 SSE 风格帧并回调进度；signal 用于 AbortController 中途取消。
+async function streamPull(nodeID, reference, onProgress, signal) {
   const resp = await fetch(`/api/nodes/${nodeID}/images/pull`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ reference }),
+    signal,
   });
   if (!resp.ok || !resp.body) {
     let msg = `HTTP ${resp.status}`;
@@ -185,8 +228,7 @@ async function streamPull(nodeID, reference, write) {
       const data = /data: (.*)/.exec(frame)?.[1];
       if (!event || !data) continue;
       if (event === 'progress') {
-        const msg = JSON.parse(data);
-        write([msg.id, msg.status, msg.progress].filter(Boolean).join(' | '));
+        onProgress(JSON.parse(data));
       } else if (event === 'error') {
         throw new Error(JSON.parse(data).message || '拉取失败');
       } else if (event === 'done') {

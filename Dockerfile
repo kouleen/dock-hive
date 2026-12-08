@@ -9,7 +9,7 @@ RUN go mod download
 # 复制整个项目到工作目录
 COPY . .
 # 构建应用，禁用 CGO
-RUN CGO_ENABLED=0 go build -o docker-hive ./main.go
+RUN CGO_ENABLED=0 go build -o dock-hive ./main.go
 
 # 第二阶段：创建轻量级运行时镜像
 FROM kouleen/alpine:latest
@@ -24,10 +24,10 @@ ENV LANG=en_US.UTF-8 \
     LC_ALL=en_US.UTF-8 \
     TZ=Asia/Shanghai
 # 从第一阶段的镜像中复制构建好的应用
-COPY --from=builder /app/docker-hive .
+COPY --from=builder /app/dock-hive .
 
 # 暴露应用监听的端口，根据实际应用修改
 EXPOSE 8080
 
 # 运行应用
-CMD ["./docker-hive"]
+CMD ["./dock-hive"]

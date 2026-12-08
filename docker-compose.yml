@@ -1,13 +1,24 @@
 services:
-  docker-hive:
-    image: ghcr.io/kouleen/docker-hive:latest
+  dock-hive:
+    image: ghcr.io/kouleen/dock-hive:latest
     container_name: docker-hive
+    ports:
+      - "8585:8080"
     volumes:
       - /usr/bin/docker:/usr/bin/docker:ro
       - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - DOCKHIVE_HTTP_ADDR=${DOCKHIVE_HTTP_ADDR}
+      - DOCKHIVE_DB_PATH=${DOCKHIVE_DB_PATH}
+      - DOCKHIVE_HEARTBEAT_INTERVAL=${DOCKHIVE_HEARTBEAT_INTERVAL}
+      - DOCKHIVE_NODE_DIAL_TIMEOUT=${DOCKHIVE_NODE_DIAL_TIMEOUT}
+      - DOCKHIVE_STATS_SAMPLE_INTERVAL=${DOCKHIVE_STATS_SAMPLE_INTERVAL}
+      - DOCKHIVE_STATS_TIMEOUT=${DOCKHIVE_STATS_TIMEOUT}
+    networks:
+      - docker-internal
 
 networks:
-  etcd-internal:
-    external: true
-  redis-internal:
-    external: true
+  docker-internal:
+    enable_ipv6: true
+    driver: bridge
+    name: docker-internal

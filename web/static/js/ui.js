@@ -17,7 +17,8 @@ export function toast(message, type = 'info', duration = 3200) {
 }
 
 // openModal 返回关闭函数；body 为 DOM 节点或 HTML 字符串。
-export function openModal({ title, body, footer, wide = false }) {
+// onClose 可选，弹窗以任意方式关闭（✕/遮罩/Esc/主动 close）后触发一次。
+export function openModal({ title, body, footer, wide = false, onClose }) {
   const mask = document.createElement('div');
   mask.className = 'modal-mask';
   const modal = document.createElement('div');
