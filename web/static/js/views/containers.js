@@ -282,7 +282,14 @@ async function openLogs(node, id) {
       <span class="muted" id="logCount" style="font-size:12px;margin-left:auto"></span>
     </div>
     <div class="log-box" id="logBox"></div>`;
-  const modal = openModal({ title: `容器日志 · ${id.slice(0, 12)}`, body, wide: true });
+  // onClose 保证弹窗以任意方式关闭（✕/遮罩/Esc）都断开 follow 流，
+  // 否则 EventSource 在后台存活并被浏览器自动重连，网络面板会持续刷 logs 请求。
+  openModal({
+    title: `容器日志 · ${id.slice(0, 12)}`,
+    body,
+    wide: true,
+    onClose: () => es?.close(),
+  });
   const logBox = body.querySelector('#logBox');
   let lineCount = 0;
   let es = null;
@@ -326,13 +333,24 @@ async function openLogs(node, id) {
   }
 
   const connect = () => {
+    es?.close();
     es = new EventSource(eventSourceURL(
       `/nodes/${node.id}/containers/${id}/logs?follow=1&tail=50&timestamps=${ts}`));
     es.addEventListener('log', (e) => {
       const msg = JSON.parse(e.data);
       appendLine(msg.stream, msg.line);
     });
-    es.onerror = () => { /* 浏览器自动重连，状态由全局 SSE 指示灯兜底 */ };
+    es.onerror = () => {
+      // EventSource 遇到错误（HTTP 4xx/5xx、节点离线、网络中断）默认会无限自动重连，
+      // 这正是网络面板里 logs?follow=1 请求一直刷的根因。这里主动 close 终止重连，
+      // 取消「跟随」勾选并提示，由用户手动重新勾选恢复，避免后台请求堆积。
+      if (!es) return;
+      es.close();
+      es = null;
+      const follow = body.querySelector('#logFollow');
+      if (follow) follow.checked = false;
+      appendLine('stderr', '日志连接已中断，重新勾选「跟随」可手动恢复');
+    };
   };
   connect();
 
@@ -347,5 +365,4 @@ async function openLogs(node, id) {
       `/nodes/${node.id}/containers/${id}/logs?follow=0&tail=5000&timestamps=1&download=1`));
     downloadText(`${id.slice(0, 12)}.log`, await resp.text());
   };
-  void modal;
 }
