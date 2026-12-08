@@ -40,13 +40,19 @@ func main() {
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// 后台循环随 rootCtx 退出，用 WaitGroup 收敛：保证存储/客户端被 defer 关闭前，
+	// 心跳与采样 goroutine 已停止使用它们，避免关闭与读写竞争。
+	var bg sync.WaitGroup
+
 	mon := monitor.New(cfg, st, mgr, broker)
-	go mon.Run(rootCtx)
+	bg.Add(1)
+	go func() { defer bg.Done(); mon.Run(rootCtx) }()
 
 	// 后台资源采样器：定时采样在线节点 → 内存缓存 → SSE 广播，替代前端 stats 轮询。
 	smp := sampler.New(cfg, st, svc, broker)
 	svc.SetSnapshotProvider(smp)
-	go smp.Run(rootCtx)
+	bg.Add(1)
+	go func() { defer bg.Done(); smp.Run(rootCtx) }()
 
 	handler := api.NewHandler(svc)
 	router, err := handler.NewRouter()
@@ -57,6 +63,11 @@ func main() {
 		Addr:              cfg.HTTPAddr,
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
+		// 让所有请求（含 /api/events SSE、容器日志 follow 长连接）的 context 派生自 rootCtx。
+		// 收到退出信号 rootCtx 取消时，这些长连接的 request ctx 立即 Done：
+		// SSE 的 c.Stream 命中 ctx.Done() 返回、日志流随连接关闭而退出，
+		// Shutdown 因而无需干等到 10s 超时，解决「每次退出必 context deadline exceeded」。
+		BaseContext: func(net.Listener) context.Context { return rootCtx },
 	}
 
 	go func() {
@@ -75,5 +86,7 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("HTTP 关闭超时: %v", err)
 	}
+	// 等心跳/采样后台循环随 rootCtx 结束，之后 defer 才安全关闭存储与客户端连接。
+	bg.Wait()
 	log.Println("DockHive 已退出")
 }
