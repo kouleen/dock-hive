@@ -90,3 +90,31 @@ func TestSampleInterval(t *testing.T) {
 		}
 	}
 }
+
+func TestSSEKeepAlive(t *testing.T) {
+	// 默认 30s。
+	t.Setenv("DOCKHIVE_SSE_KEEPALIVE", "")
+	if got := Load().SSEKeepAlive; got != 30*time.Second {
+		t.Fatalf("默认 SSE 保活间隔 = %v, want 30s", got)
+	}
+
+	// 自定义间隔生效。
+	t.Setenv("DOCKHIVE_SSE_KEEPALIVE", "15s")
+	if got := Load().SSEKeepAlive; got != 15*time.Second {
+		t.Fatalf("环境变量覆盖保活间隔 = %v, want 15s", got)
+	}
+
+	// 显式 0 是合法值，表示禁用心跳，不应回退。
+	t.Setenv("DOCKHIVE_SSE_KEEPALIVE", "0s")
+	if got := Load().SSEKeepAlive; got != 0 {
+		t.Fatalf("保活间隔 0 应表示禁用, got %v", got)
+	}
+
+	// 负值或非法时长会让 Ticker panic 或无法解析，必须回退默认 30s。
+	for _, bad := range []string{"-3s", "nope"} {
+		t.Setenv("DOCKHIVE_SSE_KEEPALIVE", bad)
+		if got := Load().SSEKeepAlive; got != 30*time.Second {
+			t.Fatalf("非法保活间隔 %q 应回退 30s, got %v", bad, got)
+		}
+	}
+}

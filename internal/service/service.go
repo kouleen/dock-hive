@@ -34,6 +34,9 @@ func (s *Service) Store() *store.Store { return s.store }
 // Broker 暴露事件总线。
 func (s *Service) Broker() *event.Broker { return s.broker }
 
+// SSEKeepAlive 暴露 SSE 保活心跳间隔给 HTTP 层；0 表示禁用心跳。
+func (s *Service) SSEKeepAlive() time.Duration { return s.cfg.SSEKeepAlive }
+
 // SetSnapshotProvider 注入后台采样器，使 HTTP 层能读取内存中的最近一次采样。
 func (s *Service) SetSnapshotProvider(p SnapshotProvider) { s.snapshots = p }
 

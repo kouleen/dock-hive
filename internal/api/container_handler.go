@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 
 	"github.com/docker/docker/api/types/container"
@@ -134,6 +135,17 @@ func (h *Handler) containerLogs(c *gin.Context) {
 	tail := c.DefaultQuery("tail", "200")
 	timestamps := c.Query("timestamps") == "1"
 
+	// 必须先 inspect 判定 TTY：非 TTY 容器日志是带 8 字节复用头的 stdout/stderr 多路流，
+	// 用 stdcopy 解复用；TTY 容器（compose tty:true / docker run -t）日志是无任何头的原始字节流，
+	// 误用 stdcopy 会把日志首字节当成 header，立刻报 "Unrecognized input header" 且零输出，
+	// 前端表现为日志框全黑。两类流的拷贝方式必须区分。
+	detail, err := h.svc.InspectContainer(c.Request.Context(), n, cid)
+	if err != nil {
+		failErr(c, http.StatusBadGateway, err)
+		return
+	}
+	isTTY := detail.Config != nil && detail.Config.Tty
+
 	opts := container.LogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
@@ -143,6 +155,10 @@ func (h *Handler) containerLogs(c *gin.Context) {
 	}
 	if since := c.Query("since"); since != "" {
 		opts.Since = since
+	}
+	// until 用于前端「向上加载更早日志」：传入当前最旧一行的时间戳，返回该时刻之前的日志。
+	if until := c.Query("until"); until != "" {
+		opts.Until = until
 	}
 	reader, err := h.svc.ContainerLogs(c.Request.Context(), n, cid, opts)
 	if err != nil {
@@ -157,7 +173,12 @@ func (h *Handler) containerLogs(c *gin.Context) {
 			c.Header("Content-Disposition",
 				fmt.Sprintf("attachment; filename=%s.log", cid[:min(12, len(cid))]))
 		}
-		_, _ = stdcopy.StdCopy(c.Writer, c.Writer, reader)
+		if isTTY {
+			// 原始流直接透传，无需解复用。
+			_, _ = io.Copy(c.Writer, reader)
+		} else {
+			_, _ = stdcopy.StdCopy(c.Writer, c.Writer, reader)
+		}
 		return
 	}
 
@@ -168,6 +189,14 @@ func (h *Handler) containerLogs(c *gin.Context) {
 	c.Status(http.StatusOK)
 	c.Writer.Flush()
 
+	if isTTY {
+		// TTY 流不区分 stdout/stderr，统一标记 stdout，单个 writer 按行编码 SSE。
+		rawWriter := &logLineWriter{stream: "stdout", ctx: c.Request.Context(), w: c.Writer}
+		_, _ = io.Copy(rawWriter, reader)
+		rawWriter.FlushRemainder()
+		return
+	}
+
 	stdoutWriter := &logLineWriter{stream: "stdout", ctx: c.Request.Context(), w: c.Writer}
 	stderrWriter := &logLineWriter{stream: "stderr", ctx: c.Request.Context(), w: c.Writer}
 	if _, err := stdcopy.StdCopy(stdoutWriter, stderrWriter, reader); err != nil &&
@@ -175,6 +204,8 @@ func (h *Handler) containerLogs(c *gin.Context) {
 		// 客户端主动断开时错误忽略，其余场景连接也即将关闭。
 		_ = err
 	}
+	stdoutWriter.FlushRemainder()
+	stderrWriter.FlushRemainder()
 }
 
 // logLineWriter 按行缓冲日志并编码为 SSE 帧，stdout/stderr 各自一个实例。
@@ -217,4 +248,16 @@ func (lw *logLineWriter) emit(line []byte) error {
 		flusher.Flush()
 	}
 	return nil
+}
+
+// FlushRemainder 在流结束时把 buf 中最后一段没有换行符结尾的内容作为一行发出，
+// 避免 TTY 原始流或末尾不带 \n 的最后一条日志被缓冲吞掉、前端少一行。
+func (lw *logLineWriter) FlushRemainder() {
+	if len(lw.buf) == 0 {
+		return
+	}
+	if lw.ctx.Err() == nil {
+		_ = lw.emit(lw.buf)
+	}
+	lw.buf = nil
 }

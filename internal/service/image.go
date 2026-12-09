@@ -45,6 +45,16 @@ func (s *Service) ListImages(ctx context.Context, n *model.Node) ([]dockclient.I
 	return out, nil
 }
 
+// InspectImage 返回单个镜像的完整详情（平台、配置、入口、环境、暴露端口、卷、标签、层信息等）。
+// imageID 可传完整 sha256 ID 或镜像引用，与 docker image inspect 同源。
+func (s *Service) InspectImage(ctx context.Context, n *model.Node, imageID string) (image.InspectResponse, error) {
+	cli, err := s.manager.Get(ctx, n)
+	if err != nil {
+		return image.InspectResponse{}, err
+	}
+	return cli.ImageInspect(ctx, imageID)
+}
+
 // PullImage 拉取镜像，逐行解析 Docker 返回的 JSON 流并回调进度；
 // onProgress 为 nil 时静默消费。出现 error 行时返回错误。
 func (s *Service) PullImage(ctx context.Context, n *model.Node, ref string, onProgress func(PullMessage)) error {

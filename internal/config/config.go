@@ -27,6 +27,9 @@ type Config struct {
 	// HeartbeatFailThreshold 节点连续心跳失败多少次后才判定离线并销毁底层连接。
 	// 设为 >1 可吸收单次网络抖动，避免一次 Ping 超时就触发昂贵的 SSH 重新握手。
 	HeartbeatFailThreshold int
+	// SSEKeepAlive 全局 SSE 长连接的保活心跳间隔：周期性下发 SSE 注释帧，
+	// 防止反向代理/CDN 因连接空闲超时掐断事件流。设为 0 表示禁用心跳。
+	SSEKeepAlive time.Duration
 }
 
 // Load 从环境变量读取配置，缺省时使用内置默认值。
@@ -40,7 +43,23 @@ func Load() *Config {
 		SampleInterval:         loadSampleInterval(),
 		StatsTimeout:           getdur("DOCKHIVE_STATS_TIMEOUT", 10*time.Second),
 		HeartbeatFailThreshold: loadFailThreshold(),
+		SSEKeepAlive:           loadKeepAlive(),
 	}
+}
+
+// loadKeepAlive 读取 SSE 保活心跳间隔，默认 30s；显式配 0 禁用；
+// 非法格式或负值回退默认，避免负时长导致 Ticker panic。
+func loadKeepAlive() time.Duration {
+	const defaultKeepAlive = 30 * time.Second
+	v := os.Getenv("DOCKHIVE_SSE_KEEPALIVE")
+	if v == "" {
+		return defaultKeepAlive
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return defaultKeepAlive
+	}
+	return d
 }
 
 // loadFailThreshold 读取心跳失败阈值，非法值（<1）回退到默认 2。

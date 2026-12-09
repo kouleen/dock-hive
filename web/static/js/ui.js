@@ -46,6 +46,11 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
     if (!mask.isConnected) return;
     mask.remove();
     document.removeEventListener('keydown', onKey);
+    // 仅当最后一个弹窗关闭时才释放背景锁，兼容 confirm 等嵌套弹窗叠加的场景。
+    if (!modalRoot().querySelector('.modal-mask')) {
+      document.body.classList.remove('modal-open');
+      document.body.style.paddingRight = '';
+    }
     onClose?.();
   };
   closeBtn.onclick = close;
@@ -62,6 +67,12 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
   }
   mask.appendChild(modal);
   modalRoot().appendChild(mask);
+  // 锁定背景滚动：弹窗打开期间禁止底层页面滚动。否则当弹窗内滚动区内容不足一屏
+  // （如日志只有几行）无法内部滚动时，滚轮/触摸会链式冒泡带动背景页一起滚动。
+  // paddingRight 补偿被隐藏的滚动条宽度，避免正文横向抖动。
+  const scrollbarWidth = window.innerWidth - document.documentElement.clientWidth;
+  document.body.classList.add('modal-open');
+  if (scrollbarWidth > 0) document.body.style.paddingRight = `${scrollbarWidth}px`;
   return { close, bodyEl, modal };
 }
 

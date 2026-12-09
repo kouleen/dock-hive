@@ -62,8 +62,9 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		api.POST("/nodes/:id/containers/:cid/rename", h.renameContainer)
 		api.POST("/nodes/:id/containers/:cid/remove", h.removeContainer)
 
-		// 镜像管理（镜像名可能含斜杠，删除用查询参数传 imageId 以规避路由通配冲突）。
+		// 镜像管理（镜像名可能含斜杠，删除/详情用查询参数传 imageId 以规避路由通配冲突）。
 		api.GET("/nodes/:id/images", h.listImages)
+		api.GET("/nodes/:id/images/inspect", h.inspectImage)
 		api.POST("/nodes/:id/images/pull", h.pullImage)
 		api.DELETE("/nodes/:id/images", h.removeImage)
 		api.POST("/nodes/:id/images/prune", h.pruneImages)

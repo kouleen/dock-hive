@@ -57,17 +57,72 @@ async function load() {
               <td data-label="引用容器">${img.containers}</td>
               <td data-label="操作" class="actions-cell">
                 <div class="actions">
-                  <button class="btn btn-sm btn-danger" data-id="${encodeURIComponent(img.id)}">删除</button>
+                  <button class="btn btn-sm" data-act="detail" data-id="${encodeURIComponent(img.id)}">详情</button>
+                  <button class="btn btn-sm btn-danger" data-act="remove" data-id="${encodeURIComponent(img.id)}">删除</button>
                 </div>
               </td>
             </tr>`).join('')}
         </tbody>
       </table>`;
     box.querySelectorAll('button[data-id]').forEach((btn) => {
-      btn.onclick = () => removeImage(btn.dataset.id, images.find((x) => encodeURIComponent(x.id) === btn.dataset.id));
+      btn.onclick = () => {
+        const target = images.find((x) => encodeURIComponent(x.id) === btn.dataset.id);
+        if (btn.dataset.act === 'detail') openImageDetail(node, target);
+        else removeImage(btn.dataset.id, target);
+      };
     });
   } catch (err) {
     box.innerHTML = `<div class="empty"><div class="icon">⚠️</div>${escapeHTML(err.message)}</div>`;
+  }
+}
+
+async function openImageDetail(node, img) {
+  const modal = openModal({ title: '镜像详情', body: '<div class="loading">加载中…</div>', wide: true });
+  try {
+    const d = await api.get(`/nodes/${node.id}/images/inspect?imageId=${encodeURIComponent(img.id)}`);
+    const cfg = d.Config || {};
+    const tags = d.RepoTags || [];
+    const digests = d.RepoDigests || [];
+    const platform = `${d.Architecture || '-'}${d.Variant ? '/' + d.Variant : ''} · ${d.Os || '-'}${d.OsVersion ? ' ' + d.OsVersion : ''}`;
+    const ports = cfg.ExposedPorts ? Object.keys(cfg.ExposedPorts) : [];
+    const vols = cfg.Volumes ? Object.keys(cfg.Volumes) : [];
+    const labels = Object.entries(cfg.Labels || {});
+    const layers = d.RootFS?.Layers || [];
+
+    modal.bodyEl.innerHTML = `
+      <dl class="detail-grid">
+        <dt>标签</dt><dd>${tags.length ? tags.map((t) => `<span class="tag">${escapeHTML(t)}</span>`).join(' ') : '-'}</dd>
+        <dt>镜像 ID</dt><dd class="mono">${escapeHTML(d.Id || '-')}</dd>
+        <dt>平台</dt><dd>${escapeHTML(platform)}</dd>
+        <dt>大小</dt><dd>${formatBytes(d.Size)}</dd>
+        <dt>创建时间</dt><dd>${formatTime(d.Created)}</dd>
+        <dt>作者</dt><dd>${escapeHTML(d.Author || '-')}</dd>
+        <dt>Docker 版本</dt><dd>${escapeHTML(d.DockerVersion || '-')}</dd>
+        <dt>入口</dt><dd class="mono">${escapeHTML((cfg.Entrypoint || []).join(' ') || '-')}</dd>
+        <dt>启动命令</dt><dd class="mono">${escapeHTML((cfg.Cmd || []).join(' ') || '-')}</dd>
+        <dt>工作目录</dt><dd class="mono">${escapeHTML(cfg.WorkingDir || '-')}</dd>
+        <dt>运行用户</dt><dd class="mono">${escapeHTML(cfg.User || '-')}</dd>
+        <dt>暴露端口</dt><dd class="mono">${ports.length ? escapeHTML(ports.join(', ')) : '-'}</dd>
+        <dt>数据卷</dt><dd class="mono">${vols.length ? escapeHTML(vols.join(', ')) : '-'}</dd>
+      </dl>
+      <h4 style="margin:18px 0 8px">环境变量 (${(cfg.Env || []).length})</h4>
+      <pre class="code-block">${escapeHTML((cfg.Env || []).join('\n')) || '-'}</pre>
+      <h4 style="margin:18px 0 8px">Labels (${labels.length})</h4>
+      ${labels.length
+        ? `<table class="data"><thead><tr><th>Key</th><th>Value</th></tr></thead><tbody>
+           ${labels.map(([k, v]) => `<tr><td class="mono">${escapeHTML(k)}</td><td class="mono">${escapeHTML(v)}</td></tr>`).join('')}
+           </tbody></table>`
+        : '<div class="muted">无 Labels</div>'}
+      <h4 style="margin:18px 0 8px">镜像层 (${layers.length} · ${escapeHTML(d.RootFS?.Type || '-')})</h4>
+      ${layers.length
+        ? `<pre class="code-block">${escapeHTML(layers.map((l, i) => `${String(i + 1).padStart(2, '0')} ${l}`).join('\n'))}</pre>`
+        : '<div class="muted">无层信息</div>'}
+      <h4 style="margin:18px 0 8px">RepoDigests (${digests.length})</h4>
+      ${digests.length
+        ? `<pre class="code-block">${escapeHTML(digests.join('\n'))}</pre>`
+        : '<div class="muted">无（本地构建、未推送仓库的镜像通常没有 digest）</div>'}`;
+  } catch (err) {
+    modal.bodyEl.innerHTML = `<div class="empty">加载失败: ${escapeHTML(err.message)}</div>`;
   }
 }
 

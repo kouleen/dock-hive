@@ -18,6 +18,22 @@ function stripAnsi(text) {
   return text.replace(ANSI_PATTERN, '');
 }
 
+// 打开日志时默认回看的历史行数：只取尾部少量行，避免大日志容器首屏拉取过多内容
+// 被反向代理判定超时/重置而打不开。历史与实时流职责分离（见 openLogs）。
+const HISTORY_TAIL = 10;
+// 向上滚动时每次向 Docker 拉取的更早日志行数（until 游标分页）。
+const HISTORY_PAGE = 50;
+// 日志 DOM 节点硬上限，防止长时间停留或频繁翻页导致节点无限膨胀拖慢页面。
+const MAX_LOG_LINES = 5000;
+// Docker timestamps 行前缀形如 2026-12-09T02:38:21.112168886Z，空格后才是正文。
+const DOCKER_TS_PATTERN = /^(\d{4}-\d{2}-\d{2}T\S+)\s([\s\S]*)$/;
+
+// parseLogLine 拆出 Docker 注入的 RFC3339 时间戳与正文；无时间戳时 ts 返回 null。
+function parseLogLine(raw) {
+  const m = DOCKER_TS_PATTERN.exec(raw);
+  return m ? { ts: m[1], content: m[2] } : { ts: null, content: raw };
+}
+
 export const containersView = {
   async render(el) {
     const node = currentNode();
@@ -252,6 +268,7 @@ async function openDetail(node, id) {
         <dt>入口</dt><dd class="mono">${escapeHTML((cfg.Entrypoint || []).join(' ')) || '-'}</dd>
         <dt>重启策略</dt><dd>${escapeHTML(hostCfg.RestartPolicy?.Name || 'no')}</dd>
         <dt>网络模式</dt><dd>${escapeHTML(hostCfg.NetworkMode || '-')}</dd>
+        <dt>TTY 模式</dt><dd>${cfg.Tty ? '开启（日志为原始流）' : '关闭（stdout/stderr 复用流）'}</dd>
         <dt>环境变量</dt><dd class="mono" style="white-space:pre-wrap">${escapeHTML((cfg.Env || []).join('\n')) || '-'}</dd>
       </dl>
       <h4 style="margin:18px 0 8px">挂载 (${(d.Mounts || []).length})</h4>
@@ -271,17 +288,27 @@ async function openLogs(node, id) {
   body.innerHTML = `
     <div class="log-toolbar">
       <input id="logSearch" placeholder="关键词过滤…"/>
-      <label class="checkbox-row" style="gap:6px">
-        <input type="checkbox" id="logFollow" checked/><span>跟随</span>
+      <label class="switch">
+        <input type="checkbox" id="logFollow" checked/>
+        <span class="track"></span><span class="switch-label">跟随</span>
       </label>
-      <label class="checkbox-row" style="gap:6px">
-        <input type="checkbox" id="logTS" checked/><span>时间戳</span>
+      <label class="switch">
+        <input type="checkbox" id="logTS" checked/>
+        <span class="track"></span><span class="switch-label">时间戳</span>
       </label>
       <button class="btn btn-sm" id="logClear">清屏</button>
       <button class="btn btn-sm" id="logDownload">下载</button>
       <span class="muted" id="logCount" style="font-size:12px;margin-left:auto"></span>
     </div>
-    <div class="log-box" id="logBox"></div>`;
+    <div class="log-wrap">
+      <div class="log-top-hint" id="logTopHint">向上滚动加载更早日志</div>
+      <div class="log-box" id="logBox"></div>
+      <button class="log-jump-bottom" id="logJump" style="display:none">↓ 回到底部</button>
+    </div>`;
+  let es = null;
+  // session 单调递增标识每一次 connect：旧连接残留的 error 事件凭令牌比对被丢弃，
+  // 确保「连接已中断」提示每次断线最多一行，不会因代理抖动/多次重连刷屏。
+  let session = 0;
   // onClose 保证弹窗以任意方式关闭（✕/遮罩/Esc）都断开 follow 流，
   // 否则 EventSource 在后台存活并被浏览器自动重连，网络面板会持续刷 logs 请求。
   openModal({
@@ -290,61 +317,217 @@ async function openLogs(node, id) {
     wide: true,
     onClose: () => es?.close(),
   });
+
   const logBox = body.querySelector('#logBox');
-  let lineCount = 0;
-  let es = null;
+  const topHint = body.querySelector('#logTopHint');
+  const jumpBtn = body.querySelector('#logJump');
 
-  // applyFilter 必须先于 appendLine 声明：历史日志在 await fetch 返回后立即
-  // 经 appendLine 调用它，const 存在暂时性死区，后置声明会抛
-  // "Cannot access 'applyFilter' before initialization"。
-  const applyFilter = () => {
-    const kw = body.querySelector('#logSearch').value.trim().toLowerCase();
-    logBox.querySelectorAll('.log-line').forEach((line) => {
-      line.classList.toggle('hide', kw && !line.dataset.raw.toLowerCase().includes(kw));
-    });
+  // —— 历史分页与跟随状态 ——
+  const keySet = new Set();   // 已渲染行的稳定键，历史窗口重叠时按它去重
+  let oldestTs = null;        // 当前最旧行时间戳，作为下一次 until 翻页游标
+  let hasMoreOlder = true;    // 是否还可能存在更早日志
+  let loadingOlder = false;   // 历史加载门控，防止滚动事件重复触发
+  let autoFollow = true;      // 是否自动滚到底部，用户主动上滑后置 false
+  let showTS = body.querySelector('#logTS').checked;
+  // Docker 的 tail 作用于「整个日志文件的最后 N 行」，until 只在该窗口内二次过滤，
+  // 固定小 tail 深翻页时窗口够不到更早历史。故每次翻页递增窗口，使其始终覆盖当前最旧行之前。
+  let tailWindow = HISTORY_TAIL;
+
+  const isPinnedToBottom = () =>
+    logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 8;
+  const lineKey = (ts, content) => (ts ? `${ts}|${content}` : content);
+
+  // renderLineContent 按 showTS 决定是否渲染时间戳；时间戳独立 span 弱化着色，
+  // 与正文形成层次。全程 textContent/DOM 节点拼接，不碰 innerHTML，避免日志内容注入。
+  const renderLineContent = (div, ts, content) => {
+    div.textContent = '';
+    if (showTS && ts) {
+      const tsEl = document.createElement('span');
+      tsEl.className = 'ts';
+      tsEl.textContent = ts;
+      div.append(tsEl, document.createTextNode(' ' + content));
+    } else {
+      div.textContent = content;
+    }
   };
-  body.querySelector('#logSearch').oninput = applyFilter;
 
-  const appendLine = (stream, line) => {
-    const clean = stripAnsi(line);
+  // buildLineDiv 把一行原始日志解析为带去重键/时间戳游标的 DOM 节点。
+  const buildLineDiv = (stream, raw) => {
+    const { ts, content } = parseLogLine(raw);
     const div = document.createElement('div');
     div.className = `log-line ${stream}`;
-    div.dataset.raw = clean;
-    div.textContent = clean;
-    logBox.appendChild(div);
-    if (++lineCount > 2000) {
-      logBox.firstChild?.remove();
-      lineCount--;
+    div.dataset.key = lineKey(ts, content);
+    div.dataset.ts = ts || '';
+    div.dataset.raw = raw;
+    renderLineContent(div, ts, content);
+    return { div, key: div.dataset.key, ts };
+  };
+
+  // trimToLimit 控制 DOM 上限：跟随中删最旧行、浏览历史时删最新行，始终保住当前浏览焦点。
+  const trimToLimit = (focus) => {
+    while (logBox.childElementCount > MAX_LOG_LINES) {
+      const node = focus === 'bottom' ? logBox.firstChild : logBox.lastChild;
+      if (!node) break;
+      keySet.delete(node.dataset.key);
+      node.remove();
     }
-    logBox.scrollTop = logBox.scrollHeight;
-    body.querySelector('#logCount').textContent = `${lineCount} 行`;
+  };
+
+  // applyFilter 必须先于 appendLine/prependLines 声明，const 存在暂时性死区。
+  // 同时负责刷新计数：无关键词显示总行数，有关键词显示「匹配 X / 共 N 行」，
+  // 避免过滤后计数仍显示全部行数造成误导。
+  const applyFilter = () => {
+    const kw = body.querySelector('#logSearch').value.trim().toLowerCase();
+    let visible = 0;
+    logBox.querySelectorAll('.log-line').forEach((line) => {
+      const hidden = !!kw && !line.dataset.raw.toLowerCase().includes(kw);
+      line.classList.toggle('hide', hidden);
+      if (!hidden) visible++;
+    });
+    const total = logBox.childElementCount;
+    body.querySelector('#logCount').textContent = kw
+      ? `匹配 ${visible} / 共 ${total} 行`
+      : `${total} 行`;
+  };
+  // 行数变化后统一走 applyFilter，保证计数与过滤态一致。
+  const updateCount = () => applyFilter();
+  body.querySelector('#logSearch').oninput = applyFilter;
+
+  // appendLine 追加新行（首屏历史 + SSE 实时）。仅自动跟随态才滚到底，避免打断用户上滑浏览。
+  const appendLine = (stream, raw) => {
+    const clean = stripAnsi(raw);
+    const { div, key } = buildLineDiv(stream, clean);
+    if (keySet.has(key)) return;
+    keySet.add(key);
+    logBox.appendChild(div);
+    trimToLimit('bottom');
+    if (autoFollow) logBox.scrollTop = logBox.scrollHeight;
+    updateCount();
     applyFilter();
   };
 
-  // 先拉取历史尾部日志，再建立 follow 流。
-  const ts = body.querySelector('#logTS').checked ? 1 : 0;
+  // prependLines 把更早日志头插到顶部，按高度差修正 scrollTop 保持视口不跳动。
+  // 入参按旧→新排列；重叠窗口中的重复行按键跳过，返回实际新增行数。
+  const prependLines = (rawLines) => {
+    const frag = document.createDocumentFragment();
+    let added = 0;
+    let newOldest = null;
+    for (const raw of rawLines) {
+      const clean = stripAnsi(raw);
+      const { div, key, ts } = buildLineDiv('stdout', clean);
+      if (keySet.has(key)) continue;
+      keySet.add(key);
+      frag.appendChild(div);
+      added++;
+      if (ts && !newOldest) newOldest = ts; // 旧→新顺序下首个带 ts 的即最旧行
+    }
+    if (added === 0) return 0;
+    const prevHeight = logBox.scrollHeight;
+    const prevTop = logBox.scrollTop;
+    logBox.insertBefore(frag, logBox.firstChild);
+    logBox.scrollTop = prevTop + (logBox.scrollHeight - prevHeight);
+    if (newOldest) oldestTs = newOldest;
+    trimToLimit('top');
+    updateCount();
+    applyFilter();
+    return added;
+  };
+
+  const markNoMore = (msg = '已到最早日志') => {
+    hasMoreOlder = false;
+    topHint.textContent = msg;
+  };
+
+  // loadOlder 以 until=最旧行时间戳 向 Docker 取更早日志，返回旧→新后头部插入。
+  // tail 窗口逐页递增（tailWindow），抵消 Docker「tail 先定位文件尾部、until 再过滤」的语义，
+  // 保证读取范围始终覆盖当前最旧行之前；到顶只以去重后零新增为准，不看返回行数（末页本就不足一页）。
+  const loadOlder = async () => {
+    if (loadingOlder || !hasMoreOlder) return;
+    if (!oldestTs) { markNoMore('该日志无时间戳，不支持向前翻页'); return; }
+    loadingOlder = true;
+    topHint.textContent = '加载更早日志…';
+    tailWindow += HISTORY_PAGE;
+    try {
+      const resp = await fetch(eventSourceURL(
+        `/nodes/${node.id}/containers/${id}/logs?follow=0&tail=${tailWindow}&timestamps=1&until=${encodeURIComponent(oldestTs)}`));
+      const text = await resp.text();
+      const rawLines = text.split('\n').filter(Boolean);
+      const added = prependLines(rawLines);
+      if (added === 0) {
+        // 递增窗口已覆盖到文件头仍无新增，才是真正触达日志起点。
+        markNoMore();
+        return;
+      }
+      topHint.textContent = '向上滚动加载更早日志';
+      // 内容仍不足一屏时不会产生滚动事件，自动续拉直到撑满可视区或到顶，避免短行场景翻不动。
+      if (hasMoreOlder && logBox.scrollHeight <= logBox.clientHeight + 40) {
+        loadingOlder = false; // 放行递归重入
+        await loadOlder();
+      }
+    } catch (err) {
+      // 请求失败回退窗口计数，下次重试仍停在同一档，不会因虚增窗口而跳过日志。
+      tailWindow -= HISTORY_PAGE;
+      topHint.textContent = '更早日志加载失败：' + err.message;
+    } finally {
+      loadingOlder = false;
+    }
+  };
+
+  // 滚动：到顶触发历史加载；离开/回到底部切换跟随态并显隐「回到底部」。
+  logBox.addEventListener('scroll', () => {
+    if (logBox.scrollTop < 30) void loadOlder();
+    if (isPinnedToBottom()) {
+      autoFollow = true;
+      jumpBtn.style.display = 'none';
+    } else {
+      autoFollow = false;
+      jumpBtn.style.display = '';
+    }
+  });
+  jumpBtn.onclick = () => {
+    logBox.scrollTop = logBox.scrollHeight;
+    autoFollow = true;
+    jumpBtn.style.display = 'none';
+  };
+
+  // 首屏固定带时间戳拉取尾部，用于初始化 until 游标；是否展示时间戳由 showTS 控制。
+  // 历史只由普通 fetch 负责，follow 流 tail=0 不重放历史，二者职责分离，杜绝重复行。
   try {
     const resp = await fetch(eventSourceURL(
-      `/nodes/${node.id}/containers/${id}/logs?follow=0&tail=300&timestamps=${ts}`));
+      `/nodes/${node.id}/containers/${id}/logs?follow=0&tail=${HISTORY_TAIL}&timestamps=1`));
     const text = await resp.text();
-    text.split('\n').filter(Boolean).forEach((line) => appendLine('stdout', line));
+    const rawLines = text.split('\n').filter(Boolean);
+    rawLines.forEach((line) => appendLine('stdout', line));
+    for (const line of rawLines) {
+      const { ts } = parseLogLine(stripAnsi(line));
+      if (ts) { oldestTs = ts; break; }
+    }
+    if (!oldestTs) markNoMore('该日志无时间戳，不支持向前翻页');
+    // 首屏行数撑不满日志框时不会产生滚动事件，用户无法靠上滑触发翻页。
+    // 这里主动补拉，直到填满可视区或确认真的没有更早日志，避免短日志弹窗「无反应」。
+    if (hasMoreOlder && logBox.scrollHeight <= logBox.clientHeight + 40) {
+      void loadOlder();
+    }
   } catch (err) {
     appendLine('stderr', '历史日志加载失败: ' + err.message);
   }
 
   const connect = () => {
     es?.close();
+    // 令牌先于新建连接自增：此前所有连接的 onerror 随即失效，只有本次连接能写中断提示。
+    const token = ++session;
+    // tail=0：follow 流不重放任何历史，只推连接建立后的新日志；历史已由 fetch 负责，避免重复行。
     es = new EventSource(eventSourceURL(
-      `/nodes/${node.id}/containers/${id}/logs?follow=1&tail=50&timestamps=${ts}`));
+      `/nodes/${node.id}/containers/${id}/logs?follow=1&tail=0&timestamps=${showTS ? 1 : 0}`));
     es.addEventListener('log', (e) => {
       const msg = JSON.parse(e.data);
       appendLine(msg.stream, msg.line);
     });
     es.onerror = () => {
-      // EventSource 遇到错误（HTTP 4xx/5xx、节点离线、网络中断）默认会无限自动重连，
-      // 这正是网络面板里 logs?follow=1 请求一直刷的根因。这里主动 close 终止重连，
-      // 取消「跟随」勾选并提示，由用户手动重新勾选恢复，避免后台请求堆积。
-      if (!es) return;
+      // 非当前连接的残留事件直接忽略，杜绝「连接已中断」提示重复刷屏。
+      if (token !== session) return;
+      // EventSource 遇到错误默认会无限自动重连，这里主动 close 终止重连，
+      // 取消「跟随」勾选并提示一次，由用户手动重新勾选恢复，避免后台请求堆积。
       es.close();
       es = null;
       const follow = body.querySelector('#logFollow');
@@ -354,12 +537,29 @@ async function openLogs(node, id) {
   };
   connect();
 
-  body.querySelector('#logClear').onclick = () => { logBox.innerHTML = ''; lineCount = 0; };
+  body.querySelector('#logClear').onclick = () => {
+    logBox.innerHTML = '';
+    keySet.clear();
+    oldestTs = null;
+    hasMoreOlder = true;
+    tailWindow = HISTORY_TAIL;
+    topHint.textContent = '向上滚动加载更早日志';
+    updateCount();
+  };
   body.querySelector('#logFollow').onchange = (e) => {
     if (e.target.checked) connect();
     else { es?.close(); es = null; }
   };
-  body.querySelector('#logTS').onchange = () => { es?.close(); logBox.innerHTML = ''; lineCount = 0; connect(); };
+  // 切换时间戳只重渲染现有行并让后续 SSE 行带上/去掉时间，无需清空已加载的历史。
+  body.querySelector('#logTS').onchange = () => {
+    showTS = body.querySelector('#logTS').checked;
+    logBox.querySelectorAll('.log-line').forEach((d) => {
+      const { ts, content } = parseLogLine(d.dataset.raw);
+      renderLineContent(d, ts, content);
+    });
+    applyFilter();
+    connect();
+  };
   body.querySelector('#logDownload').onclick = async () => {
     const resp = await fetch(eventSourceURL(
       `/nodes/${node.id}/containers/${id}/logs?follow=0&tail=5000&timestamps=1&download=1`));

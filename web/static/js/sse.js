@@ -14,8 +14,12 @@ export function connectSSE(handlers) {
     es = new EventSource('/api/events');
 
     es.addEventListener('ready', () => {
+      // retry>0 表示这是断线后的重新建连：触发 reconnect 让上层做一次全量对齐，
+      // 补回断连期间错过的事件；首次连接 retry=0，不触发，避免与首屏加载重复请求。
+      const reconnected = retry > 0;
       retry = 0;
       setOnline(true);
+      if (reconnected) handlers.reconnect?.();
     });
     es.addEventListener('node_status', (e) => {
       handlers.nodeStatus?.(JSON.parse(e.data));

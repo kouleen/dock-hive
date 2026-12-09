@@ -96,6 +96,14 @@ function bindSSE() {
       dot.className = 'sse-dot ' + (online ? 'online' : 'offline');
       text.textContent = online ? '实时连接正常' : '连接断开，重连中…';
     },
+    // SSE 断线重连成功后全量对齐一次节点，补回断连期间错过的 node_status 事件。
+    // 以此取代原先的 30s 定时轮询：正常连接时零周期请求，仅在重连这一刻拉一次。
+    reconnect: async () => {
+      try {
+        await refreshNodes();
+        renderNodeSelect();
+      } catch { /* 对齐失败则等下一次重连，不打扰用户 */ }
+    },
     nodeStatus: (node) => {
       emitNodeStatus(node);
       renderNodeSelect();
@@ -121,13 +129,8 @@ async function bootstrap() {
   renderNodeSelect();
   if (!location.hash) location.hash = '#/nodes';
   await mountView();
-  // 节点列表定时兜底刷新，防止 SSE 丢事件后状态长期不一致。
-  setInterval(async () => {
-    try {
-      await refreshNodes();
-      renderNodeSelect();
-    } catch { /* 忽略后台刷新错误 */ }
-  }, 30000);
+  // 不再做周期性轮询：节点状态由 SSE node_status 实时推送，
+  // 断线重连后由 reconnect 回调全量对齐，全程无定时器数据请求。
 }
 
 bootstrap();

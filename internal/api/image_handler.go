@@ -23,6 +23,25 @@ func (h *Handler) listImages(c *gin.Context) {
 	ok(c, list)
 }
 
+// inspectImage 返回单个镜像详情。镜像 ID 经查询参数传递，规避镜像名含斜杠的路由通配冲突。
+func (h *Handler) inspectImage(c *gin.Context) {
+	n, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	imageID := c.Query("imageId")
+	if imageID == "" {
+		fail(c, http.StatusBadRequest, "镜像 ID 不能为空")
+		return
+	}
+	detail, err := h.svc.InspectImage(c.Request.Context(), n, imageID)
+	if err != nil {
+		failErr(c, http.StatusBadGateway, err)
+		return
+	}
+	ok(c, detail)
+}
+
 // pullImage 通过 POST 长连接返回 SSE 风格的进度帧：
 // event: progress / event: done / event: error。
 // 浏览器端用 fetch + ReadableStream 读取（EventSource 不支持 POST）。
