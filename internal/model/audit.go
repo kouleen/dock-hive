@@ -13,10 +13,14 @@ const (
 	ResourceNode      = "node"
 	ResourceContainer = "container"
 	ResourceImage     = "image"
+	ResourceNetwork   = "network"
+	ResourceVolume    = "volume"
+	ResourceUser      = "user"
+	ResourceRole      = "role"
 )
 
-// AuditLog 记录所有变更类操作（容器/镜像/节点），只读查询不记录。
-// 当前为单用户自用面板，暂不关联用户；预留 Actor 字段。
+// AuditLog 记录所有变更类操作（节点/容器/镜像/网络/卷/用户/角色），只读查询不记录。
+// Actor 记录操作人邮箱；无会话上下文的后台动作记为 system。
 type AuditLog struct {
 	ID uint `gorm:"primarykey" json:"id"`
 
@@ -35,3 +39,6 @@ type AuditLog struct {
 
 // TableName 显式指定表名。
 func (AuditLog) TableName() string { return "audit_logs" }
+
+// EventNodeID 实现 event.NodeScoped，供 SSE 按节点范围过滤审计事件。
+func (a AuditLog) EventNodeID() uint { return a.NodeID }

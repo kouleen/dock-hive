@@ -17,10 +17,22 @@ type HostDetail struct {
 	Network              string         `json:"network"`
 }
 
-// ListNodes 返回脱敏后的全部节点。
-func (s *Service) ListNodes() ([]model.SafeNode, error) {
+// ListNodes 返回脱敏后的节点列表；非 admin 仅返回其 NodeScope 内的节点，
+// 过滤发生在 SQL 层而非前端隐藏，空范围直接返回空切片。
+func (s *Service) ListNodes(scope *NodeScope) ([]model.SafeNode, error) {
+	query := s.store.DB.Order("id asc")
+	if scope != nil && !scope.All {
+		if len(scope.IDs) == 0 {
+			return []model.SafeNode{}, nil
+		}
+		idList := make([]uint, 0, len(scope.IDs))
+		for id := range scope.IDs {
+			idList = append(idList, id)
+		}
+		query = query.Where("id IN ?", idList)
+	}
 	var nodes []model.Node
-	if err := s.store.DB.Order("id asc").Find(&nodes).Error; err != nil {
+	if err := query.Find(&nodes).Error; err != nil {
 		return nil, err
 	}
 	views := make([]model.SafeNode, 0, len(nodes))
@@ -30,13 +42,21 @@ func (s *Service) ListNodes() ([]model.SafeNode, error) {
 	return views, nil
 }
 
-// ListGroups 返回去重后的分组名。
-func (s *Service) ListGroups() ([]string, error) {
+// ListGroups 返回当前节点范围内去重后的分组名。
+func (s *Service) ListGroups(scope *NodeScope) ([]string, error) {
+	query := s.store.DB.Model(&model.Node{}).Where("group_name <> ''")
+	if scope != nil && !scope.All {
+		if len(scope.IDs) == 0 {
+			return []string{}, nil
+		}
+		idList := make([]uint, 0, len(scope.IDs))
+		for id := range scope.IDs {
+			idList = append(idList, id)
+		}
+		query = query.Where("id IN ?", idList)
+	}
 	var groups []string
-	err := s.store.DB.Model(&model.Node{}).
-		Where("group_name <> ''").
-		Distinct().
-		Pluck("group_name", &groups).Error
+	err := query.Distinct().Pluck("group_name", &groups).Error
 	return groups, err
 }
 
@@ -60,7 +80,7 @@ func (s *Service) CreateNode(ctx context.Context, n *model.Node) error {
 	if err := s.store.DB.Create(n).Error; err != nil {
 		return fmt.Errorf("保存节点失败（名称可能重复）: %w", err)
 	}
-	s.recordAudit(n.ID, n.Name, model.ResourceNode, n.Name, "node.create", n.Mode, nil)
+	s.recordAudit(ctx, n.ID, n.Name, model.ResourceNode, n.Name, "node.create", n.Mode, nil)
 	return nil
 }
 
@@ -106,12 +126,12 @@ func (s *Service) UpdateNode(ctx context.Context, id uint, patch *model.Node) er
 		return err
 	}
 	s.manager.Invalidate(id)
-	s.recordAudit(id, patch.Name, model.ResourceNode, patch.Name, "node.update", patch.Mode, nil)
+	s.recordAudit(ctx, id, patch.Name, model.ResourceNode, patch.Name, "node.update", patch.Mode, nil)
 	return nil
 }
 
 // DeleteNode 删除节点并关闭其缓存连接。
-func (s *Service) DeleteNode(id uint) error {
+func (s *Service) DeleteNode(ctx context.Context, id uint) error {
 	var n model.Node
 	if err := s.store.DB.First(&n, id).Error; err != nil {
 		return err
@@ -120,7 +140,10 @@ func (s *Service) DeleteNode(id uint) error {
 	if err := s.store.DB.Delete(&model.Node{}, id).Error; err != nil {
 		return err
 	}
-	s.recordAudit(id, n.Name, model.ResourceNode, n.Name, "node.delete", "", nil)
+	// 节点消失后清理授权残表，避免悬空授权在重建同 ID 节点时误放行。
+	s.store.DB.Where("node_id = ?", id).Delete(&model.RoleNode{})
+	s.store.DB.Where("node_id = ?", id).Delete(&model.UserNode{})
+	s.recordAudit(ctx, id, n.Name, model.ResourceNode, n.Name, "node.delete", "", nil)
 	return nil
 }
 

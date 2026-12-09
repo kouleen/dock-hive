@@ -205,6 +205,6 @@ func (s *Service) RemoveContainer(ctx context.Context, n *model.Node, cid string
 // lifecycle 统一包装容器变更操作：执行 + 审计。
 func (s *Service) lifecycle(ctx context.Context, n *model.Node, cid, action string, fn func() error) error {
 	err := fn()
-	s.recordAudit(n.ID, n.Name, model.ResourceContainer, cid, action, cid, err)
+	s.recordAudit(ctx, n.ID, n.Name, model.ResourceContainer, cid, action, cid, err)
 	return err
 }

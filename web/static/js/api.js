@@ -1,16 +1,47 @@
 // 统一的后端请求封装：解析 {code,message,data} 包裹，失败抛出 Error。
+// 鉴权职责：自动注入 Bearer token；401 统一清会话并触发登录视图（由 app.js 注册回调）。
+
+const TOKEN_KEY = 'dockhive.token';
+
+// 401 处理器，由 app.js 启动时注册；避免与 auth.js 形成循环依赖。
+let unauthorizedHandler = null;
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = fn;
+}
+
+export function getToken() {
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setToken(token) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+}
+
+export function clearToken() {
+  localStorage.removeItem(TOKEN_KEY);
+}
+
 async function request(path, options = {}) {
   const opts = { headers: {}, ...options };
   if (opts.body !== undefined && !(opts.body instanceof FormData)) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(opts.body);
   }
+  const token = getToken();
+  if (token) opts.headers.Authorization = `Bearer ${token}`;
+
   const resp = await fetch('/api' + path, opts);
   let payload = null;
   try {
     payload = await resp.json();
   } catch {
     /* 非 JSON 响应（如流式接口误用），交给状态码判断 */
+  }
+  if (resp.status === 401) {
+    // token 缺失/失效/被登出：清本地会话并切登录页，避免后续请求继续 401 刷屏。
+    clearToken();
+    if (typeof unauthorizedHandler === 'function') unauthorizedHandler();
+    throw new Error(payload?.message || '登录已失效，请重新登录');
   }
   if (!resp.ok || (payload && payload.code !== 0)) {
     throw new Error(payload?.message || `请求失败 (HTTP ${resp.status})`);
@@ -25,7 +56,10 @@ export const api = {
   del: (path) => request(path, { method: 'DELETE' }),
 };
 
-// 读取 SSE 流（GET，日志接口）。
+// 读取 SSE/流式 URL：EventSource 无法自定义请求头，会话 token 走 query 参数通道。
 export function eventSourceURL(path) {
-  return '/api' + path;
+  const url = '/api' + path;
+  const token = getToken();
+  if (!token) return url;
+  return url + (path.includes('?') ? '&' : '?') + 'access_token=' + encodeURIComponent(token);
 }

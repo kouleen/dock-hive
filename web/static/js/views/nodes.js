@@ -5,23 +5,26 @@ import {
   formatTime, meterLevel,
 } from '../ui.js';
 import { state, refreshNodes, onNodeStatus, onNodeStats } from '../store.js';
+import { hasPermission } from '../auth.js';
 
 let unsubStatus = null;
 let unsubStats = null;
+let ownerMap = new Map();
 
 export const nodesView = {
   async render(el) {
+    const canManage = hasPermission('node:manage');
     el.innerHTML = `
       <div class="panel">
         <div class="panel-head">
           <div class="title">节点列表</div>
           <div class="spacer"></div>
-          <button class="btn btn-primary" id="btnAddNode">＋ 新增节点</button>
+          ${canManage ? '<button class="btn btn-primary" id="btnAddNode">＋ 新增节点</button>' : ''}
         </div>
         <div class="panel-body" id="nodeGroups"><div class="loading">加载中…</div></div>
       </div>`;
 
-    document.getElementById('btnAddNode').onclick = () => nodeForm(null);
+    if (canManage) document.getElementById('btnAddNode').onclick = () => nodeForm(null);
     await paint();
 
     // 资源指标改由后台采样器经 SSE 推送：初次打开读一次内存快照即时渲染，
@@ -41,14 +44,15 @@ async function paint() {
   const wrap = document.getElementById('nodeGroups');
   if (!wrap) return;
   if (!state.nodes.length) {
+    const canManage = hasPermission('node:manage');
     wrap.innerHTML = `
       <div class="empty">
         <div class="icon">🖥</div>
         <div>还没有纳管任何节点</div>
-        <div style="margin:10px 0 16px">点击「新增节点」接入本机或远端 Docker 主机</div>
-        <button class="btn btn-primary" id="btnEmptyAdd">＋ 新增节点</button>
+        <div style="margin:10px 0 16px">${canManage ? '点击「新增节点」接入本机或远端 Docker 主机' : '当前账号尚未被授权任何节点，请联系管理员分配'}</div>
+        ${canManage ? '<button class="btn btn-primary" id="btnEmptyAdd">＋ 新增节点</button>' : ''}
       </div>`;
-    document.getElementById('btnEmptyAdd').onclick = () => nodeForm(null);
+    if (canManage) document.getElementById('btnEmptyAdd').onclick = () => nodeForm(null);
     return;
   }
 
@@ -74,6 +78,9 @@ async function paint() {
 }
 
 function cardHTML(n) {
+  const canManage = hasPermission('node:manage');
+  const canAdmin = hasPermission('user:manage');
+  const owner = canAdmin ? (ownerMap.get(n.created_by) || (n.created_by ? `用户#${n.created_by}` : '无主节点')) : null;
   return `
   <div class="panel node-card" data-node-id="${n.id}">
     <div class="node-card-head">
@@ -91,6 +98,7 @@ function cardHTML(n) {
       <div>内核：<b>${escapeHTML(n.kernel_version || '-')}</b></div>
       <div>CPU：<b>${n.cpu_count || '-'} 核</b></div>
       <div>内存：<b>${n.mem_total ? formatBytes(n.mem_total) : '-'}</b></div>
+      ${owner ? `<div>归属：<b>${escapeHTML(owner)}</b></div>` : ''}
     </div>
     <div class="node-stats" id="stats-${n.id}">
       <div class="muted" style="font-size:12px">${n.status === 'online' ? '资源指标采集中…' : '节点离线，暂无资源指标'}</div>
@@ -100,8 +108,10 @@ function cardHTML(n) {
     <div class="node-actions">
       <button class="btn btn-sm" data-action="detail" data-id="${n.id}">主机详情</button>
       <button class="btn btn-sm" data-action="test" data-id="${n.id}">连通测试</button>
+      ${canAdmin ? `<button class="btn btn-sm" data-action="transfer" data-id="${n.id}">转移归属</button>` : ''}
+      ${canManage ? `
       <button class="btn btn-sm" data-action="edit" data-id="${n.id}">编辑</button>
-      <button class="btn btn-sm btn-danger" data-action="delete" data-id="${n.id}">删除</button>
+      <button class="btn btn-sm btn-danger" data-action="delete" data-id="${n.id}">删除</button>` : ''}
     </div>
   </div>`;
 }
@@ -179,6 +189,61 @@ async function handleAction(action, id) {
     return;
   }
   if (action === 'detail') return showDetail(id);
+  if (action === 'transfer') return transferOwner(n);
+}
+
+async function transferOwner(n) {
+  const users = await api.get('/users');
+  const form = document.createElement('div');
+  const desc = document.createElement('p');
+  desc.className = 'muted';
+  desc.style.marginTop = '0';
+  desc.textContent = `将节点「${n.name}」的归属转移给指定用户，原归属人不再拥有该节点的所有权（角色授权不受影响）。`;
+  const field = document.createElement('label');
+  field.className = 'field';
+  const span = document.createElement('span');
+  span.textContent = '新归属人 *';
+  const select = document.createElement('select');
+  const options = ['<option value="">请选择用户</option>']
+    .concat(users.map((u) => `<option value="${u.id}" ${u.id === n.created_by ? 'selected' : ''}>${escapeHTML(u.display_name || u.email)}</option>`));
+  select.innerHTML = options.join('');
+  field.append(span, select);
+  const errBox = document.createElement('div');
+  errBox.className = 'auth-error';
+  errBox.hidden = true;
+  form.append(desc, field, errBox);
+
+  const modal = openModal({ title: `转移归属 · ${n.name}`, body: form });
+  const footer = document.createElement('div');
+  footer.className = 'modal-foot';
+  const cancelBtn = document.createElement('button');
+  cancelBtn.className = 'btn';
+  cancelBtn.textContent = '取消';
+  const okBtn = document.createElement('button');
+  okBtn.className = 'btn btn-primary';
+  okBtn.textContent = '确认转移';
+  footer.append(cancelBtn, okBtn);
+  modal.modal.appendChild(footer);
+  cancelBtn.onclick = modal.close;
+  okBtn.onclick = async () => {
+    errBox.hidden = true;
+    const userId = Number(select.value);
+    if (!userId) {
+      errBox.textContent = '请选择新归属人';
+      errBox.hidden = false;
+      return;
+    }
+    try {
+      await api.put(`/nodes/${n.id}/owner`, { user_id: userId });
+      toast('节点归属已转移', 'success');
+      modal.close();
+      await refreshNodes();
+      paint();
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.hidden = false;
+    }
+  };
 }
 
 async function showDetail(id) {

@@ -6,6 +6,7 @@ import {
 } from '../ui.js';
 import { currentNode, onContainerStats } from '../store.js';
 import { openCreateContainer, presetFromInspect } from './container-form.js';
+import { hasPermission } from '../auth.js';
 
 let unsubStats = null;
 let statsNodeId = null;
@@ -42,6 +43,7 @@ export const containersView = {
       el.innerHTML = emptyNodeHTML();
       return;
     }
+    const canManage = hasPermission('container:manage');
     el.innerHTML = `
       <div class="panel">
         <div class="panel-head">
@@ -53,7 +55,7 @@ export const containersView = {
             <option value="running" ${!showAll ? 'selected' : ''}>仅运行中</option>
           </select>
           <button class="btn btn-sm" id="btnRefresh">刷新</button>
-          <button class="btn btn-sm btn-primary" id="btnCreate">创建容器</button>
+          ${canManage ? '<button class="btn btn-sm btn-primary" id="btnCreate">创建容器</button>' : ''}
         </div>
         <div class="panel-body table-wrap">
           <div id="containerTable"><div class="loading">加载中…</div></div>
@@ -172,6 +174,7 @@ function tableHTML(rows) {
             <div class="actions">
               <button class="btn btn-sm" data-act="logs" data-id="${c.id}" data-name="${escapeHTML(c.name)}">日志</button>
               <button class="btn btn-sm" data-act="detail" data-id="${c.id}">详情</button>
+              ${hasPermission('container:manage') ? `
               <button class="btn btn-sm" data-act="clone" data-id="${c.id}">复制</button>
               ${c.running
                 ? `<button class="btn btn-sm" data-act="stop" data-id="${c.id}">停止</button>
@@ -181,6 +184,7 @@ function tableHTML(rows) {
               ${c.state === 'paused' ? `<button class="btn btn-sm" data-act="unpause" data-id="${c.id}">恢复</button>` : ''}
               <button class="btn btn-sm" data-act="rename" data-id="${c.id}">重命名</button>
               <button class="btn btn-sm btn-danger" data-act="remove" data-id="${c.id}" data-name="${escapeHTML(c.name)}">删除</button>
+              ` : ''}
             </div>
           </td>
         </tr>`;

@@ -19,7 +19,8 @@ func parseNodeID(c *gin.Context) (uint, bool) {
 	return uint(id), true
 }
 
-// loadNode 加载节点，失败时已写好响应。
+// loadNode 加载节点并做节点级隔离校验，失败时已写好响应。
+// 全部节点级路由的统一入口：范围外节点一律 403，不漏到任何资源处理器。
 func (h *Handler) loadNode(c *gin.Context) (*model.Node, bool) {
 	id, ok := parseNodeID(c)
 	if !ok {
@@ -30,11 +31,36 @@ func (h *Handler) loadNode(c *gin.Context) (*model.Node, bool) {
 		fail(c, http.StatusNotFound, "节点不存在")
 		return nil, false
 	}
+	scope, ok := h.currentScope(c)
+	if !ok {
+		return nil, false
+	}
+	if !scope.CanAccess(n.ID) {
+		fail(c, http.StatusForbidden, "无权访问该节点")
+		return nil, false
+	}
 	return n, true
 }
 
+// requireNodeOwner 节点注册的编辑/删除仅 admin 或 owner（created_by）可执行。
+func (h *Handler) requireNodeOwner(c *gin.Context, n *model.Node) bool {
+	if h.isAdmin(c) {
+		return true
+	}
+	sess, ok := h.currentSession(c)
+	if !ok || n.CreatedBy != sess.UserID {
+		fail(c, http.StatusForbidden, "仅管理员或节点归属人可修改/删除该节点")
+		return false
+	}
+	return true
+}
+
 func (h *Handler) listNodes(c *gin.Context) {
-	nodes, err := h.svc.ListNodes()
+	scope, valid := h.currentScope(c)
+	if !valid {
+		return
+	}
+	nodes, err := h.svc.ListNodes(scope)
 	if err != nil {
 		failErr(c, http.StatusInternalServerError, err)
 		return
@@ -43,7 +69,11 @@ func (h *Handler) listNodes(c *gin.Context) {
 }
 
 func (h *Handler) listGroups(c *gin.Context) {
-	groups, err := h.svc.ListGroups()
+	scope, valid := h.currentScope(c)
+	if !valid {
+		return
+	}
+	groups, err := h.svc.ListGroups(scope)
 	if err != nil {
 		failErr(c, http.StatusInternalServerError, err)
 		return
@@ -58,6 +88,10 @@ func (h *Handler) createNode(c *gin.Context) {
 		return
 	}
 	n := in.ToModel()
+	// 节点归属当前创建人，保证其立即可见；admin 创建的节点 owner 同样落 admin。
+	if sess, ok := h.currentSession(c); ok {
+		n.CreatedBy = sess.UserID
+	}
 	if err := h.svc.CreateNode(c.Request.Context(), &n); err != nil {
 		failErr(c, http.StatusBadRequest, err)
 		return
@@ -70,12 +104,21 @@ func (h *Handler) updateNode(c *gin.Context) {
 	if !okID {
 		return
 	}
+	existing, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	if !h.requireNodeOwner(c, existing) {
+		return
+	}
 	var in model.NodeInput
 	if err := c.ShouldBindJSON(&in); err != nil {
 		fail(c, http.StatusBadRequest, "请求体解析失败: "+err.Error())
 		return
 	}
 	patch := in.ToModel()
+	// 归属人不允许通过编辑接口转移 owner，owner 变更走管理员专用授权接口。
+	patch.CreatedBy = existing.CreatedBy
 	if err := h.svc.UpdateNode(c.Request.Context(), id, &patch); err != nil {
 		failErr(c, http.StatusBadRequest, err)
 		return
@@ -93,7 +136,14 @@ func (h *Handler) deleteNode(c *gin.Context) {
 	if !okID {
 		return
 	}
-	if err := h.svc.DeleteNode(id); err != nil {
+	existing, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	if !h.requireNodeOwner(c, existing) {
+		return
+	}
+	if err := h.svc.DeleteNode(c.Request.Context(), id); err != nil {
 		failErr(c, http.StatusBadRequest, err)
 		return
 	}
@@ -131,11 +181,11 @@ func (h *Handler) testSavedNode(c *gin.Context) {
 }
 
 func (h *Handler) nodeDetail(c *gin.Context) {
-	id, okID := parseNodeID(c)
-	if !okID {
+	n, loaded := h.loadNode(c)
+	if !loaded {
 		return
 	}
-	detail, err := h.svc.HostDetail(c.Request.Context(), id)
+	detail, err := h.svc.HostDetail(c.Request.Context(), n.ID)
 	if err != nil {
 		failErr(c, http.StatusBadGateway, err)
 		return
@@ -144,11 +194,11 @@ func (h *Handler) nodeDetail(c *gin.Context) {
 }
 
 func (h *Handler) nodeStats(c *gin.Context) {
-	id, okID := parseNodeID(c)
-	if !okID {
+	n, loaded := h.loadNode(c)
+	if !loaded {
 		return
 	}
-	stats, err := h.svc.NodeStats(c.Request.Context(), id)
+	stats, err := h.svc.NodeStats(c.Request.Context(), n.ID)
 	if err != nil {
 		failErr(c, http.StatusBadGateway, err)
 		return
@@ -160,11 +210,11 @@ func (h *Handler) nodeStats(c *gin.Context) {
 // 页面初次打开先读快照即时渲染，后续由 SSE 推送增量更新，无需轮询等待。
 // 尚未采到数据时各字段为 null/零时间，前端据此显示「采集中」占位。
 func (h *Handler) samplingSnapshot(c *gin.Context) {
-	id, valid := parseNodeID(c)
-	if !valid {
+	n, loaded := h.loadNode(c)
+	if !loaded {
 		return
 	}
-	nodeStats, containerStats, sampledAt := h.svc.Snapshot(id)
+	nodeStats, containerStats, sampledAt := h.svc.Snapshot(n.ID)
 	ok(c, gin.H{
 		"node_stats":      nodeStats,
 		"container_stats": containerStats,

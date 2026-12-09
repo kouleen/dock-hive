@@ -40,6 +40,10 @@ type Node struct {
 	Mode   string `gorm:"size:16;not null" json:"mode"`
 	Status string `gorm:"size:16;not null;default:unknown" json:"status"`
 
+	// CreatedBy 节点归属用户 ID：谁创建谁拥有，始终在其节点可见范围内。
+	// 0 表示升级前遗留的无主节点，默认仅 admin 可见，需 admin 指派 owner 或授权。
+	CreatedBy uint `gorm:"not null;default:0;index" json:"created_by"`
+
 	// Address 远端主机地址 host:port（tls/ssh 模式使用）。
 	Address string `gorm:"size:255" json:"address"`
 	// SocketPath Docker unix socket 路径，local/ssh 模式使用。
@@ -77,6 +81,9 @@ type Node struct {
 
 // TableName 显式指定表名。
 func (Node) TableName() string { return "nodes" }
+
+// EventNodeID 实现 event.NodeScoped，供 SSE 按节点范围过滤节点状态事件。
+func (n SafeNode) EventNodeID() uint { return n.ID }
 
 // SafeView 节点脱敏视图：列表/详情接口返回时抹掉密钥材料，仅保留是否已配置的标记。
 type SafeNode struct {

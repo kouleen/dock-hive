@@ -67,7 +67,7 @@ func (s *Service) PullImage(ctx context.Context, n *model.Node, ref string, onPr
 	}
 	rc, err := cli.ImagePull(ctx, ref, image.PullOptions{})
 	if err != nil {
-		s.recordAudit(n.ID, n.Name, model.ResourceImage, ref, "image.pull", "", err)
+		s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.pull", "", err)
 		return err
 	}
 	defer rc.Close()
@@ -97,7 +97,7 @@ func (s *Service) PullImage(ctx context.Context, n *model.Node, ref string, onPr
 	if pullErr == nil {
 		pullErr = ctx.Err()
 	}
-	s.recordAudit(n.ID, n.Name, model.ResourceImage, ref, "image.pull", "", pullErr)
+	s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.pull", "", pullErr)
 	return pullErr
 }
 
@@ -108,7 +108,7 @@ func (s *Service) RemoveImage(ctx context.Context, n *model.Node, imageID string
 		return nil, err
 	}
 	resp, err := cli.ImageRemove(ctx, imageID, image.RemoveOptions{Force: force, PruneChildren: true})
-	s.recordAudit(n.ID, n.Name, model.ResourceImage, imageID, "image.remove",
+	s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, imageID, "image.remove",
 		fmt.Sprintf("force=%v", force), err)
 	return resp, err
 }
@@ -121,7 +121,7 @@ func (s *Service) PruneDanglingImages(ctx context.Context, n *model.Node) (*Prun
 	}
 	args := filters.NewArgs(filters.Arg("dangling", "true"))
 	report, err := cli.ImagesPrune(ctx, args)
-	s.recordAudit(n.ID, n.Name, model.ResourceImage, "<dangling>", "image.prune",
+	s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, "<dangling>", "image.prune",
 		fmt.Sprintf("deleted=%d space=%d", len(report.ImagesDeleted), report.SpaceReclaimed), err)
 	if err != nil {
 		return nil, err

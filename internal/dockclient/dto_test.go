@@ -67,7 +67,7 @@ func TestToImageDTODangling(t *testing.T) {
 
 func TestTruncateID(t *testing.T) {
 	cases := map[string]string{
-		"sha256:abcdef": "abcdef",
+		"sha256:abcdef":          "abcdef",
 		"abcdef1234567890abcdef": "abcdef1234567890abc",
 	}
 	for in, want := range cases {

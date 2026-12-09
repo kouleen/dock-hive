@@ -209,13 +209,14 @@ table.data .actions { display: flex; gap: 6px; flex-wrap: wrap; }
 /* 操作审计表：固定表格布局，列宽只由表头声明决定、与单元格内容长度解耦，
    避免对象列出现超长容器 ID / 镜像 sha256 时撑动整表，导致切换资源过滤后列宽反复跳变。 */
 table.audit-table { table-layout: fixed; }
-/* 固定各短列宽度；对象列(第4列)不设宽，自动吃掉剩余空间成为最宽列。 */
+/* 固定各短列宽度；对象列(第5列)不设宽，自动吃掉剩余空间成为最宽列。 */
 table.audit-table th:nth-child(1) { width: 150px; } /* 时间 */
-table.audit-table th:nth-child(2) { width: 92px; }  /* 节点 */
-table.audit-table th:nth-child(3) { width: 80px; }  /* 资源 */
-table.audit-table th:nth-child(5) { width: 138px; } /* 操作 */
-table.audit-table th:nth-child(6) { width: 78px; }  /* 结果 */
-table.audit-table th:nth-child(7) { width: 180px; } /* 错误信息 */
+table.audit-table th:nth-child(2) { width: 140px; } /* 操作人 */
+table.audit-table th:nth-child(3) { width: 92px; }  /* 节点 */
+table.audit-table th:nth-child(4) { width: 80px; }  /* 资源 */
+table.audit-table th:nth-child(6) { width: 138px; } /* 操作 */
+table.audit-table th:nth-child(7) { width: 78px; }  /* 结果 */
+table.audit-table th:nth-child(8) { width: 180px; } /* 错误信息 */
 /* 超长无空格 ID 在固定列宽内折行而不是撑列；时间保持单行，徽章禁止逐字竖排。 */
 table.audit-table td { overflow-wrap: anywhere; }
 table.audit-table td:nth-child(1) { white-space: nowrap; }
@@ -431,4 +432,109 @@ pre.code-block {
   /* 创建表单：短字段与动态行在窄屏压成两列网格，避免输入框过窄。 */
   .form-grid { grid-template-columns: 1fr; }
   .dyn-row, .dyn-row.bind-row { grid-template-columns: 1fr 1fr; }
+}
+
+/* ========== 侧边栏用户区 ========== */
+.sidebar-user {
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  display: flex; align-items: center; gap: 10px;
+}
+.sidebar-user-meta { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.sidebar-user-name {
+  font-size: 13px; font-weight: 600; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sidebar-user-email {
+  font-size: 11.5px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* ========== 登录/注册全屏卡片 ========== */
+body.auth-screen .sidebar,
+body.auth-screen .topbar,
+body.auth-screen .sidebar-mask { display: none; }
+body.auth-screen .main { margin-left: 0; }
+body.auth-screen .content { padding: 0; }
+
+.auth-screen-inner {
+  min-height: 100vh;
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px 16px;
+  background:
+    radial-gradient(1100px 480px at 85% -10%, rgba(37, 99, 235, .08), transparent 60%),
+    radial-gradient(900px 420px at -10% 110%, rgba(22, 163, 74, .07), transparent 55%),
+    var(--bg);
+}
+.auth-card {
+  width: 100%; max-width: 400px;
+  padding: 30px 28px 26px;
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
+  animation: auth-rise .28s ease both;
+}
+@keyframes auth-rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.auth-brand { text-align: center; margin-bottom: 20px; }
+.auth-logo { font-size: 30px; display: block; margin-bottom: 6px; }
+.auth-title { font-size: 21px; font-weight: 700; }
+.auth-subtitle { font-size: 12.5px; color: var(--muted); margin-top: 3px; }
+
+.auth-tabs {
+  display: flex; gap: 6px;
+  background: var(--gray-weak);
+  border-radius: var(--radius-sm);
+  padding: 4px; margin-bottom: 18px;
+}
+.auth-tab {
+  flex: 1; border: 0; background: transparent;
+  padding: 8px 0; border-radius: 6px;
+  font-size: 13.5px; color: var(--text-2); cursor: pointer;
+  transition: background .15s, color .15s, box-shadow .15s;
+}
+.auth-tab.active {
+  background: var(--card); color: var(--primary);
+  font-weight: 600; box-shadow: var(--shadow);
+}
+.auth-form label.field:last-of-type { margin-bottom: 16px; }
+.auth-submit { width: 100%; padding: 10px 14px; font-size: 14px; }
+.auth-error {
+  background: var(--red-weak); color: var(--red);
+  border: 1px solid #f3c2c2; border-radius: var(--radius-sm);
+  padding: 8px 11px; font-size: 12.5px; margin-bottom: 14px;
+  word-break: break-all;
+}
+.auth-code-row { display: flex; gap: 8px; }
+.auth-code-row input { flex: 1; min-width: 0; }
+.auth-code-btn { flex: none; min-width: 108px; }
+
+@media (max-width: 860px) {
+  .auth-card { padding: 24px 20px 22px; }
+  .auth-screen-inner { padding: 16px 12px; }
+}
+
+/* ========== 权限勾选与节点授权 ========== */
+.perm-groups {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 14px;
+  margin-bottom: 14px;
+}
+.perm-group {
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 12px 14px; background: var(--gray-weak);
+}
+.perm-group-title { font-weight: 600; font-size: 13px; margin-bottom: 10px; color: var(--text-2); }
+.perm-item { margin-bottom: 9px; }
+.perm-item:last-child { margin-bottom: 0; }
+.grant-list {
+  display: flex; flex-direction: column; gap: 10px;
+  max-height: 52vh; overflow-y: auto;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 12px 14px;
+}
+.grant-list .perm-item { margin-bottom: 0; }
+
+@media (max-width: 860px) {
+  .perm-groups { grid-template-columns: 1fr; }
 }

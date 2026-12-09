@@ -1,4 +1,7 @@
 // 全局 SSE 客户端：单连接订阅后端全部事件，断线自动重连。
+// EventSource 无法自定义请求头，token 经 eventSourceURL 拼到 query 参数。
+import { eventSourceURL } from './api.js';
+
 export function connectSSE(handlers) {
   let es = null;
   let retry = 0;
@@ -11,7 +14,7 @@ export function connectSSE(handlers) {
 
   function open() {
     if (closed) return;
-    es = new EventSource('/api/events');
+    es = new EventSource(eventSourceURL('/events'));
 
     es.addEventListener('ready', () => {
       // retry>0 表示这是断线后的重新建连：触发 reconnect 让上层做一次全量对齐，

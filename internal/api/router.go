@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/kouleen/dock-hive/internal/auth"
 	"github.com/kouleen/dock-hive/internal/service"
 	"github.com/kouleen/dock-hive/web"
 )
@@ -21,7 +22,8 @@ func NewHandler(svc *service.Service) *Handler {
 	return &Handler{svc: svc}
 }
 
-// NewRouter 构建 Gin 路由引擎。auth 中间件位置预留给后续登录鉴权。
+// NewRouter 构建 Gin 路由引擎：公开接口仅限健康检查与认证三件套，
+// 其余 /api 路由全部经过 requireAuth，并按权限点二次守卫。
 func (h *Handler) NewRouter() (*gin.Engine, error) {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
@@ -30,51 +32,86 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 
 	api := r.Group("/api")
 	{
+		// 公开接口：无需登录。
 		api.GET("/health", func(c *gin.Context) { ok(c, gin.H{"status": "up"}) })
+		api.POST("/auth/send-code", h.sendCode)
+		api.POST("/auth/register", h.register)
+		api.POST("/auth/login", h.login)
 
-		// 实时事件（SSE）。
-		api.GET("/events", h.events)
+		// 受保护接口：先过会话鉴权。
+		secured := api.Group("/", h.requireAuth)
+		secured.POST("/auth/logout", h.logout)
+		secured.GET("/auth/me", h.me)
+
+		// 实时事件（SSE）：EventSource 靠 ?access_token= 携带会话。
+		secured.GET("/events", h.events)
 
 		// 节点管理。
-		api.GET("/nodes", h.listNodes)
-		api.GET("/nodes/groups", h.listGroups)
-		api.POST("/nodes", h.createNode)
-		api.PUT("/nodes/:id", h.updateNode)
-		api.DELETE("/nodes/:id", h.deleteNode)
-		api.POST("/nodes/test", h.testNode)
-		api.POST("/nodes/:id/test", h.testSavedNode)
-		api.GET("/nodes/:id/detail", h.nodeDetail)
-		api.GET("/nodes/:id/stats", h.nodeStats)
-		// 采样器内存快照：页面初次打开即时渲染，后续指标走 SSE 推送。
-		api.GET("/nodes/:id/sampling", h.samplingSnapshot)
+		secured.GET("/nodes", h.requirePermission(auth.PermNodeView), h.listNodes)
+		secured.GET("/nodes/groups", h.requirePermission(auth.PermNodeView), h.listGroups)
+		secured.POST("/nodes", h.requirePermission(auth.PermNodeManage), h.createNode)
+		secured.PUT("/nodes/:id", h.requirePermission(auth.PermNodeManage), h.updateNode)
+		secured.DELETE("/nodes/:id", h.requirePermission(auth.PermNodeManage), h.deleteNode)
+		secured.POST("/nodes/test", h.requirePermission(auth.PermNodeManage), h.testNode)
+		secured.POST("/nodes/:id/test", h.requirePermission(auth.PermNodeView), h.testSavedNode)
+		secured.GET("/nodes/:id/detail", h.requirePermission(auth.PermNodeView), h.nodeDetail)
+		secured.GET("/nodes/:id/stats", h.requirePermission(auth.PermNodeView), h.nodeStats)
+		secured.GET("/nodes/:id/sampling", h.requirePermission(auth.PermNodeView), h.samplingSnapshot)
+		// 节点 owner 转移：管理员专用（handler 内再做 admin 双重校验）。
+		secured.PUT("/nodes/:id/owner", h.requirePermission(auth.PermUserManage), h.transferNodeOwner)
+
+		// 用户、角色与节点授权管理（仅持有 user:manage 的管理员）。
+		secured.GET("/users", h.requirePermission(auth.PermUserManage), h.listUsers)
+		secured.POST("/users", h.requirePermission(auth.PermUserManage), h.createUser)
+		secured.PUT("/users/:id", h.requirePermission(auth.PermUserManage), h.updateUser)
+		secured.DELETE("/users/:id", h.requirePermission(auth.PermUserManage), h.deleteUser)
+		secured.POST("/users/:id/password", h.requirePermission(auth.PermUserManage), h.resetUserPassword)
+		secured.GET("/users/:id/nodes", h.requirePermission(auth.PermUserManage), h.listUserNodes)
+		secured.PUT("/users/:id/nodes", h.requirePermission(auth.PermUserManage), h.setUserNodes)
+		secured.GET("/roles", h.requirePermission(auth.PermUserManage), h.listRoles)
+		secured.GET("/roles/catalog", h.requirePermission(auth.PermUserManage), h.permissionCatalog)
+		secured.PUT("/roles/:id/permissions", h.requirePermission(auth.PermUserManage), h.updateRolePermissions)
+		secured.GET("/roles/:id/nodes", h.requirePermission(auth.PermUserManage), h.listRoleNodes)
+		secured.PUT("/roles/:id/nodes", h.requirePermission(auth.PermUserManage), h.setRoleNodes)
 
 		// 容器管理。
-		api.GET("/nodes/:id/containers", h.listContainers)
-		api.POST("/nodes/:id/containers/create", h.createContainer)
-		api.GET("/nodes/:id/containers/stats", h.containerStatsBatch)
-		api.GET("/nodes/:id/containers/:cid", h.inspectContainer)
-		api.GET("/nodes/:id/containers/:cid/stats", h.containerStatsOne)
-		api.GET("/nodes/:id/containers/:cid/logs", h.containerLogs)
-		api.POST("/nodes/:id/containers/:cid/start", h.startContainer)
-		api.POST("/nodes/:id/containers/:cid/stop", h.stopContainer)
-		api.POST("/nodes/:id/containers/:cid/restart", h.restartContainer)
-		api.POST("/nodes/:id/containers/:cid/pause", h.pauseContainer)
-		api.POST("/nodes/:id/containers/:cid/unpause", h.unpauseContainer)
-		api.POST("/nodes/:id/containers/:cid/rename", h.renameContainer)
-		api.POST("/nodes/:id/containers/:cid/remove", h.removeContainer)
+		secured.GET("/nodes/:id/containers", h.requirePermission(auth.PermContainerView), h.listContainers)
+		secured.POST("/nodes/:id/containers/create", h.requirePermission(auth.PermContainerManage), h.createContainer)
+		secured.GET("/nodes/:id/containers/stats", h.requirePermission(auth.PermContainerView), h.containerStatsBatch)
+		secured.GET("/nodes/:id/containers/:cid", h.requirePermission(auth.PermContainerView), h.inspectContainer)
+		secured.GET("/nodes/:id/containers/:cid/stats", h.requirePermission(auth.PermContainerView), h.containerStatsOne)
+		secured.GET("/nodes/:id/containers/:cid/logs", h.requirePermission(auth.PermContainerView), h.containerLogs)
+		secured.POST("/nodes/:id/containers/:cid/start", h.requirePermission(auth.PermContainerManage), h.startContainer)
+		secured.POST("/nodes/:id/containers/:cid/stop", h.requirePermission(auth.PermContainerManage), h.stopContainer)
+		secured.POST("/nodes/:id/containers/:cid/restart", h.requirePermission(auth.PermContainerManage), h.restartContainer)
+		secured.POST("/nodes/:id/containers/:cid/pause", h.requirePermission(auth.PermContainerManage), h.pauseContainer)
+		secured.POST("/nodes/:id/containers/:cid/unpause", h.requirePermission(auth.PermContainerManage), h.unpauseContainer)
+		secured.POST("/nodes/:id/containers/:cid/rename", h.requirePermission(auth.PermContainerManage), h.renameContainer)
+		secured.POST("/nodes/:id/containers/:cid/remove", h.requirePermission(auth.PermContainerManage), h.removeContainer)
 
-		// 网络（创建容器时选择自定义网络；NetworkMode 填网络名即由 daemon 自动接入）。
-		api.GET("/nodes/:id/networks", h.listNetworks)
+		// 网络管理。静态段（inspect/connect/disconnect）与 nodes/:id 平级，不与参数段混用。
+		secured.GET("/nodes/:id/networks", h.requirePermission(auth.PermNetworkView), h.listNetworks)
+		secured.GET("/nodes/:id/networks/inspect", h.requirePermission(auth.PermNetworkView), h.inspectNetwork)
+		secured.POST("/nodes/:id/networks", h.requirePermission(auth.PermNetworkManage), h.createNetwork)
+		secured.DELETE("/nodes/:id/networks", h.requirePermission(auth.PermNetworkManage), h.removeNetwork)
+		secured.POST("/nodes/:id/networks/connect", h.requirePermission(auth.PermNetworkManage), h.connectNetwork)
+		secured.POST("/nodes/:id/networks/disconnect", h.requirePermission(auth.PermNetworkManage), h.disconnectNetwork)
+
+		// 数据卷管理。与 networks 平级静态段，卷名经查询参数传递。
+		secured.GET("/nodes/:id/volumes", h.requirePermission(auth.PermVolumeView), h.listVolumes)
+		secured.GET("/nodes/:id/volumes/inspect", h.requirePermission(auth.PermVolumeView), h.inspectVolume)
+		secured.POST("/nodes/:id/volumes", h.requirePermission(auth.PermVolumeManage), h.createVolume)
+		secured.DELETE("/nodes/:id/volumes", h.requirePermission(auth.PermVolumeManage), h.removeVolume)
 
 		// 镜像管理（镜像名可能含斜杠，删除/详情用查询参数传 imageId 以规避路由通配冲突）。
-		api.GET("/nodes/:id/images", h.listImages)
-		api.GET("/nodes/:id/images/inspect", h.inspectImage)
-		api.POST("/nodes/:id/images/pull", h.pullImage)
-		api.DELETE("/nodes/:id/images", h.removeImage)
-		api.POST("/nodes/:id/images/prune", h.pruneImages)
+		secured.GET("/nodes/:id/images", h.requirePermission(auth.PermImageView), h.listImages)
+		secured.GET("/nodes/:id/images/inspect", h.requirePermission(auth.PermImageView), h.inspectImage)
+		secured.POST("/nodes/:id/images/pull", h.requirePermission(auth.PermImageManage), h.pullImage)
+		secured.DELETE("/nodes/:id/images", h.requirePermission(auth.PermImageManage), h.removeImage)
+		secured.POST("/nodes/:id/images/prune", h.requirePermission(auth.PermImageManage), h.pruneImages)
 
 		// 审计日志。
-		api.GET("/audit", h.listAudit)
+		secured.GET("/audit", h.requirePermission(auth.PermAuditView), h.listAudit)
 	}
 
 	// 静态前端（go:embed 打包进单二进制）。

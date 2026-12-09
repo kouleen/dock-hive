@@ -74,7 +74,7 @@ func (s *Service) CreateContainer(ctx context.Context, n *model.Node, in CreateC
 	for _, netName := range nets {
 		created, ensureErr := s.ensureNetwork(ctx, cli, netName)
 		if ensureErr != nil {
-			s.recordAudit(n.ID, n.Name, model.ResourceContainer, in.Name, "container.create",
+			s.recordAudit(ctx, n.ID, n.Name, model.ResourceContainer, in.Name, "container.create",
 				fmt.Sprintf("image=%s network=%s ensure_failed=%v", in.Image, netName, ensureErr), ensureErr)
 			return container.CreateResponse{}, ensureErr
 		}
@@ -86,13 +86,13 @@ func (s *Service) CreateContainer(ctx context.Context, n *model.Node, in CreateC
 	// 主网络（nets[0]）经 HostConfig.NetworkMode 在创建时接入，networkingConfig 传 nil。
 	resp, err := cli.ContainerCreate(ctx, cfg, hostCfg, nil, nil, strings.TrimSpace(in.Name))
 	if err != nil {
-		s.recordAudit(n.ID, n.Name, model.ResourceContainer, in.Name, "container.create", in.Image, err)
+		s.recordAudit(ctx, n.ID, n.Name, model.ResourceContainer, in.Name, "container.create", in.Image, err)
 		return container.CreateResponse{}, err
 	}
 
 	// 其余网络在容器落地后逐个连接；单网络时 nets[1:] 为空，跳过。
 	if connectErr := s.connectExtraNetworks(ctx, cli, resp.ID, nets[1:]); connectErr != nil {
-		s.recordAudit(n.ID, n.Name, model.ResourceContainer, resp.ID, "container.create",
+		s.recordAudit(ctx, n.ID, n.Name, model.ResourceContainer, resp.ID, "container.create",
 			fmt.Sprintf("image=%s networks=%v connect_failed=%v", in.Image, nets, connectErr), connectErr)
 		return resp, fmt.Errorf("容器 %s 已创建但接入附加网络失败: %w", resp.ID[:min(12, len(resp.ID))], connectErr)
 	}
@@ -100,7 +100,7 @@ func (s *Service) CreateContainer(ctx context.Context, n *model.Node, in CreateC
 	if in.Start {
 		if startErr := cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); startErr != nil {
 			// 容器已落地，仅启动失败：保留 ID 并审计失败，错误信息明确提示容器实际已创建。
-			s.recordAudit(n.ID, n.Name, model.ResourceContainer, resp.ID, "container.create",
+			s.recordAudit(ctx, n.ID, n.Name, model.ResourceContainer, resp.ID, "container.create",
 				fmt.Sprintf("image=%s start_failed=%v", in.Image, startErr), startErr)
 			return resp, fmt.Errorf("容器 %s 已创建但启动失败: %w", resp.ID[:min(12, len(resp.ID))], startErr)
 		}
@@ -109,7 +109,7 @@ func (s *Service) CreateContainer(ctx context.Context, n *model.Node, in CreateC
 	if len(createdNets) > 0 {
 		detail += " net_created=" + strings.Join(createdNets, ",")
 	}
-	s.recordAudit(n.ID, n.Name, model.ResourceContainer, firstNonEmptyStr(in.Name, resp.ID),
+	s.recordAudit(ctx, n.ID, n.Name, model.ResourceContainer, firstNonEmptyStr(in.Name, resp.ID),
 		"container.create", detail, nil)
 	return resp, nil
 }

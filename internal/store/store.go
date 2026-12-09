@@ -31,8 +31,14 @@ func Open(dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("打开 SQLite 失败: %w", err)
 	}
-	if err := db.AutoMigrate(&model.Node{}, &model.AuditLog{}); err != nil {
+	if err := db.AutoMigrate(
+		&model.Node{}, &model.AuditLog{},
+		&model.Role{}, &model.User{}, &model.RoleNode{}, &model.UserNode{},
+	); err != nil {
 		return nil, fmt.Errorf("数据库迁移失败: %w", err)
+	}
+	if err := SeedRoles(db); err != nil {
+		return nil, fmt.Errorf("内置角色播种失败: %w", err)
 	}
 	return &Store{DB: db}, nil
 }

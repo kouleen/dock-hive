@@ -30,6 +30,14 @@ type Config struct {
 	// SSEKeepAlive 全局 SSE 长连接的保活心跳间隔：周期性下发 SSE 注释帧，
 	// 防止反向代理/CDN 因连接空闲超时掐断事件流。设为 0 表示禁用心跳。
 	SSEKeepAlive time.Duration
+	// SessionTTL 登录会话（内存 token）有效期，默认 24h；进程重启后会话全部失效需重新登录。
+	SessionTTL time.Duration
+	// SMTP 注册验证码发信配置；Host 为空表示未配置，发送验证码接口将返回配置缺失错误。
+	SMTPHost     string
+	SMTPPort     string
+	SMTPUser     string
+	SMTPPassword string
+	SMTPFrom     string
 }
 
 // Load 从环境变量读取配置，缺省时使用内置默认值。
@@ -44,6 +52,12 @@ func Load() *Config {
 		StatsTimeout:           getdur("DOCKHIVE_STATS_TIMEOUT", 10*time.Second),
 		HeartbeatFailThreshold: loadFailThreshold(),
 		SSEKeepAlive:           loadKeepAlive(),
+		SessionTTL:             loadSessionTTL(),
+		SMTPHost:               getenv("DOCKHIVE_SMTP_HOST", ""),
+		SMTPPort:               getenv("DOCKHIVE_SMTP_PORT", "587"),
+		SMTPUser:               getenv("DOCKHIVE_SMTP_USER", ""),
+		SMTPPassword:           getenv("DOCKHIVE_SMTP_PASSWORD", ""),
+		SMTPFrom:               getenv("DOCKHIVE_SMTP_FROM", ""),
 	}
 }
 
@@ -58,6 +72,21 @@ func loadKeepAlive() time.Duration {
 	d, err := time.ParseDuration(v)
 	if err != nil || d < 0 {
 		return defaultKeepAlive
+	}
+	return d
+}
+
+// loadSessionTTL 读取登录会话有效期，默认 24h；非法格式或非正值回退默认，
+// 避免 0/负值让会话创建即过期。会话仅存进程内存，重启后一律失效。
+func loadSessionTTL() time.Duration {
+	const defaultTTL = 24 * time.Hour
+	v := os.Getenv("DOCKHIVE_SESSION_TTL")
+	if v == "" {
+		return defaultTTL
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		return defaultTTL
 	}
 	return d
 }

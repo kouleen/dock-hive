@@ -5,6 +5,7 @@ import {
 } from '../ui.js';
 import { currentNode } from '../store.js';
 import { openCreateContainer } from './container-form.js';
+import { hasPermission } from '../auth.js';
 
 export const imagesView = {
   async render(el) {
@@ -58,9 +59,9 @@ async function load() {
               <td data-label="引用容器">${img.containers}</td>
               <td data-label="操作" class="actions-cell">
                 <div class="actions">
-                  <button class="btn btn-sm" data-act="run" data-id="${encodeURIComponent(img.id)}">创建容器</button>
+                  ${hasPermission('container:manage') ? `<button class="btn btn-sm" data-act="run" data-id="${encodeURIComponent(img.id)}">创建容器</button>` : ''}
                   <button class="btn btn-sm" data-act="detail" data-id="${encodeURIComponent(img.id)}">详情</button>
-                  <button class="btn btn-sm btn-danger" data-act="remove" data-id="${encodeURIComponent(img.id)}">删除</button>
+                  ${hasPermission('image:manage') ? `<button class="btn btn-sm btn-danger" data-act="remove" data-id="${encodeURIComponent(img.id)}">删除</button>` : ''}
                 </div>
               </td>
             </tr>`).join('')}

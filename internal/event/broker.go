@@ -27,6 +27,12 @@ type Event struct {
 	Data interface{} `json:"data"`
 }
 
+// NodeScoped 由携带节点归属的事件实现，SSE 层据此按订阅者的节点范围过滤；
+// 不实现该接口的事件视为全局事件，仅 admin 可见。
+type NodeScoped interface {
+	EventNodeID() uint
+}
+
 // Broker 进程内事件总线。
 type Broker struct {
 	mu        sync.RWMutex

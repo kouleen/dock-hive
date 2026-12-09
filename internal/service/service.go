@@ -2,8 +2,10 @@
 package service
 
 import (
+	"context"
 	"time"
 
+	"github.com/kouleen/dock-hive/internal/auth"
 	"github.com/kouleen/dock-hive/internal/config"
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/event"
@@ -18,12 +20,30 @@ type Service struct {
 	manager   *dockclient.Manager
 	broker    *event.Broker
 	snapshots SnapshotProvider
+
+	// 认证相关：内存会话与验证码缓存，进程重启即失效（用户确认的设计）。
+	sessions    *auth.ExpireMap[string, Session]
+	verifyCodes *auth.ExpireMap[string, string]
+	resendGuard *auth.ExpireMap[string, struct{}]
+	mailer      codeSender
 }
 
 // New 创建业务服务。
 func New(cfg *config.Config, st *store.Store, mgr *dockclient.Manager, b *event.Broker) *Service {
-	return &Service{cfg: cfg, store: st, manager: mgr, broker: b}
+	return &Service{
+		cfg:         cfg,
+		store:       st,
+		manager:     mgr,
+		broker:      b,
+		sessions:    auth.NewExpireMap[string, Session](),
+		verifyCodes: auth.NewExpireMap[string, string](),
+		resendGuard: auth.NewExpireMap[string, struct{}](),
+		mailer:      auth.NewMailer(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPassword, cfg.SMTPFrom),
+	}
 }
+
+// SetMailer 替换发信实现，仅供测试注入内存假发信器。
+func (s *Service) SetMailer(m codeSender) { s.mailer = m }
 
 // Manager 暴露客户端管理器给需要直连的处理器（如日志流）。
 func (s *Service) Manager() *dockclient.Manager { return s.manager }
@@ -49,8 +69,10 @@ func (s *Service) Snapshot(nodeID uint) (*dockclient.NodeStats, map[string]*dock
 }
 
 // recordAudit 写入一条审计日志并广播审计事件；审计自身失败不阻断主流程。
-func (s *Service) recordAudit(nodeID uint, nodeName, resourceType, resourceName, action, detail string, err error) {
+// Actor 从 ctx 中的会话提取（操作人邮箱），无会话时记 system。
+func (s *Service) recordAudit(ctx context.Context, nodeID uint, nodeName, resourceType, resourceName, action, detail string, err error) {
 	rec := model.AuditLog{
+		Actor:        ActorFromContext(ctx),
 		NodeID:       nodeID,
 		NodeName:     nodeName,
 		ResourceType: resourceType,

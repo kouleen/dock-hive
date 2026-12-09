@@ -1,6 +1,7 @@
 package dockclient
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/network"
+	"github.com/docker/docker/api/types/volume"
 )
 
 // PortMapping 容器端口映射。
@@ -62,7 +64,7 @@ type ImageDTO struct {
 	Dangling bool `json:"dangling"`
 }
 
-// NetworkDTO 节点网络视图，供创建容器时选择接入网络。
+// NetworkDTO 节点网络视图，供创建容器时选择接入网络与网络管理页列表展示。
 type NetworkDTO struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
@@ -71,6 +73,50 @@ type NetworkDTO struct {
 	Internal bool   `json:"internal"`
 	// BuiltIn 标记 Docker 预置网络（bridge/host/none），其余为用户自定义网络。
 	BuiltIn bool `json:"built_in"`
+	// Containers 接入该网络的容器数量，由 service 层对每个网络做 inspect 聚合得到；
+	// inspect 探测失败时降级为 0，不拖垮整个列表。
+	Containers int `json:"containers"`
+	// CreatedAt 网络创建时间，同样来自 inspect；列表摘要不可得时为零值。
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// NetworkContainerDTO 网络详情中的接入容器条目。
+type NetworkContainerDTO struct {
+	ID          string `json:"id"`
+	ShortID     string `json:"short_id"`
+	Name        string `json:"name"`
+	IPv4Address string `json:"ipv4_address"`
+	IPv6Address string `json:"ipv6_address"`
+	MacAddress  string `json:"mac_address"`
+}
+
+// NetworkDetailDTO 网络详情：在列表视图基础上补充子网、接入容器清单与网络级配置。
+type NetworkDetailDTO struct {
+	NetworkDTO
+	// Subnets IPAM 中声明的子网列表，空网络为空数组而非 null。
+	Subnets []string `json:"subnets"`
+	// AttachedContainers 接入容器清单，按容器 ID 排序保证渲染稳定；
+	// 命名避开嵌入字段 NetworkDTO.Containers（计数），防止 JSON 键冲突。
+	AttachedContainers []NetworkContainerDTO `json:"attached_containers"`
+	Labels             map[string]string     `json:"labels"`
+	Options            map[string]string     `json:"options"`
+	EnableIPv6         bool                  `json:"enable_ipv6"`
+	Attachable         bool                  `json:"attachable"`
+}
+
+// VolumeDTO 数据卷视图。
+type VolumeDTO struct {
+	Name       string `json:"name"`
+	Driver     string `json:"driver"`
+	Scope      string `json:"scope"`
+	Mountpoint string `json:"mountpoint"`
+	// RefCount 引用该卷的容器数；daemon 不可得时为 -1（与 SDK 哨兵一致），前端按未知显示「-」而非伪造 0。
+	RefCount int64 `json:"ref_count"`
+	// Size 卷占用字节数。daemon 对非 local 驱动返回 -1 表示不可得，此时映射为 nil，
+	// 前端显示「-」；绝不能把不可得伪造成 0（TR-10.2）。
+	Size      *int64            `json:"size"`
+	CreatedAt time.Time         `json:"created_at"`
+	Labels    map[string]string `json:"labels"`
 }
 
 // NodeStats 节点级资源汇总。
@@ -132,18 +178,82 @@ func ToImageDTO(img image.Summary) ImageDTO {
 // ToNetworkDTO 将 SDK 网络摘要转为前端视图。
 func ToNetworkDTO(n network.Summary) NetworkDTO {
 	return NetworkDTO{
-		ID:       n.ID,
-		Name:     n.Name,
-		Driver:   n.Driver,
-		Scope:    n.Scope,
-		Internal: n.Internal,
-		BuiltIn:  isBuiltInNetwork(n.Name),
+		ID:         n.ID,
+		Name:       n.Name,
+		Driver:     n.Driver,
+		Scope:      n.Scope,
+		Internal:   n.Internal,
+		BuiltIn:    isBuiltInNetwork(n.Name),
+		Containers: len(n.Containers),
+		CreatedAt:  n.Created,
 	}
+}
+
+// ToNetworkDetailDTO 将 SDK 网络详情转为前端视图：
+// 接入容器按容器 ID 排序输出，保证同一网络多次查看顺序稳定；子网只保留非空条目。
+func ToNetworkDetailDTO(n network.Inspect) NetworkDetailDTO {
+	dto := NetworkDetailDTO{
+		NetworkDTO:         ToNetworkDTO(n),
+		Subnets:            make([]string, 0, len(n.IPAM.Config)),
+		AttachedContainers: make([]NetworkContainerDTO, 0, len(n.Containers)),
+		Labels:             n.Labels,
+		Options:            n.Options,
+		EnableIPv6:         n.EnableIPv6,
+		Attachable:         n.Attachable,
+	}
+	for _, cfg := range n.IPAM.Config {
+		if cfg.Subnet != "" {
+			dto.Subnets = append(dto.Subnets, cfg.Subnet)
+		}
+	}
+	ids := make([]string, 0, len(n.Containers))
+	for id := range n.Containers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		ep := n.Containers[id]
+		dto.AttachedContainers = append(dto.AttachedContainers, NetworkContainerDTO{
+			ID:          id,
+			ShortID:     truncateID(id),
+			Name:        ep.Name,
+			IPv4Address: ep.IPv4Address,
+			IPv6Address: ep.IPv6Address,
+			MacAddress:  ep.MacAddress,
+		})
+	}
+	return dto
 }
 
 // isBuiltInNetwork 判定是否为 Docker 预置网络；其余名称一律视为用户自定义网络。
 func isBuiltInNetwork(name string) bool {
 	return name == "bridge" || name == "host" || name == "none"
+}
+
+// ToVolumeDTO 将 SDK 数据卷转为前端视图：
+// Size 为 -1（非 local 驱动或 daemon 未提供）时输出 nil，绝不伪造成 0；
+// CreatedAt 是 SDK 的 RFC3339 字符串，解析失败保留零值，不阻断列表渲染。
+func ToVolumeDTO(v volume.Volume) VolumeDTO {
+	dto := VolumeDTO{
+		Name:       v.Name,
+		Driver:     v.Driver,
+		Scope:      v.Scope,
+		Mountpoint: v.Mountpoint,
+		Labels:     v.Labels,
+	}
+	if v.UsageData != nil {
+		dto.RefCount = v.UsageData.RefCount
+		if v.UsageData.Size >= 0 {
+			size := v.UsageData.Size
+			dto.Size = &size
+		}
+	}
+	if v.CreatedAt != "" {
+		if t, err := time.Parse(time.RFC3339, v.CreatedAt); err == nil {
+			dto.CreatedAt = t
+		}
+	}
+	return dto
 }
 
 // ParseStats 解析一次 StatsResponse 采样并计算 CPU/内存百分比，算法与 docker CLI 一致。

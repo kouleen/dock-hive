@@ -38,6 +38,10 @@ type ContainerStatsEnvelope struct {
 	Stats     map[string]*dockclient.ContainerStats `json:"stats"`
 }
 
+// EventNodeID 实现 event.NodeScoped，供 SSE 按订阅者节点范围过滤采样事件。
+func (e NodeStatsEnvelope) EventNodeID() uint      { return e.NodeID }
+func (e ContainerStatsEnvelope) EventNodeID() uint { return e.NodeID }
+
 // Sampler 后台采样器：定时采样、内存缓存、SSE 广播三位一体。
 type Sampler struct {
 	cfg    *config.Config

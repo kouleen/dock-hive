@@ -6,11 +6,22 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/kouleen/dock-hive/internal/event"
+	"github.com/kouleen/dock-hive/internal/service"
 )
 
 // events 全局 SSE 入口，推送节点状态、审计、通知等事件。
 // 前端通过单个 EventSource 连接订阅全部事件，按 event 类型分发。
+// 节点隔离在此收口：非 admin 订阅者只收到其 NodeScope 内节点的事件，
+// 不带节点归属的全局事件对非 admin 直接丢弃。
 func (h *Handler) events(c *gin.Context) {
+	scope, valid := h.currentScope(c)
+	if !valid {
+		return
+	}
+	isAdmin := h.isAdmin(c)
+
 	ch, cancel := h.svc.Broker().Subscribe()
 	defer cancel()
 
@@ -40,6 +51,9 @@ func (h *Handler) events(c *gin.Context) {
 			if !alive {
 				return false
 			}
+			if !h.eventVisible(e, isAdmin, scope) {
+				return true
+			}
 			frame, err := e.Marshal()
 			if err != nil {
 				return true
@@ -60,4 +74,17 @@ func (h *Handler) events(c *gin.Context) {
 			return false
 		}
 	})
+}
+
+// eventVisible 按订阅者范围判定事件是否可下发：admin 全量；
+// 节点归属事件按 NodeID 判定；无节点归属的全局事件非 admin 不可见。
+func (h *Handler) eventVisible(e event.Event, isAdmin bool, scope *service.NodeScope) bool {
+	if isAdmin {
+		return true
+	}
+	scoped, ok := e.Data.(event.NodeScoped)
+	if !ok {
+		return false
+	}
+	return scope.CanAccess(scoped.EventNodeID())
 }

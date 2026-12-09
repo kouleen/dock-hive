@@ -7,6 +7,7 @@ let page = 1;
 const pageSize = 20;
 let resourceType = '';
 let statusFilter = '';
+let actorFilter = '';
 let unsubscribe = null;
 
 export const auditView = {
@@ -16,11 +17,16 @@ export const auditView = {
         <div class="panel-head">
           <div class="title">操作审计</div>
           <div class="spacer"></div>
+          <input id="auditActor" placeholder="操作人邮箱" style="width:170px" value="${escapeHTML(actorFilter)}"/>
           <select id="auditResource" style="width:140px">
             <option value="">全部资源</option>
             <option value="node">节点</option>
             <option value="container">容器</option>
             <option value="image">镜像</option>
+            <option value="network">网络</option>
+            <option value="volume">数据卷</option>
+            <option value="user">用户</option>
+            <option value="role">角色</option>
           </select>
           <select id="auditStatus" style="width:130px">
             <option value="">全部结果</option>
@@ -39,6 +45,9 @@ export const auditView = {
     document.getElementById('auditStatus').onchange = (e) => {
       statusFilter = e.target.value; page = 1; load();
     };
+    document.getElementById('auditActor').oninput = debounce((e) => {
+      actorFilter = e.target.value.trim(); page = 1; load();
+    }, 350);
     await load();
     // 新审计事件到达时静默刷新当前页（防抖避免连续操作时频繁请求）。
     const refresh = debounce(() => load(), 800);
@@ -53,6 +62,7 @@ async function load() {
   const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
   if (resourceType) params.set('resource_type', resourceType);
   if (statusFilter) params.set('status', statusFilter);
+  if (actorFilter) params.set('actor', actorFilter);
   try {
     const data = await api.get('/audit?' + params.toString());
     if (!data.items.length) {
@@ -60,11 +70,12 @@ async function load() {
     } else {
       box.innerHTML = `
         <table class="data audit-table">
-          <thead><tr><th>时间</th><th>节点</th><th>资源</th><th>对象</th><th>操作</th><th>结果</th><th>错误信息</th></tr></thead>
+          <thead><tr><th>时间</th><th>操作人</th><th>节点</th><th>资源</th><th>对象</th><th>操作</th><th>结果</th><th>错误信息</th></tr></thead>
           <tbody>
             ${data.items.map((r) => `
               <tr>
                 <td data-label="时间" class="mono">${formatTime(r.created_at)}</td>
+                <td data-label="操作人" class="mono">${escapeHTML(r.actor || '-')}</td>
                 <td data-label="节点">${escapeHTML(r.node_name || '-')}</td>
                 <td data-label="资源">${escapeHTML(r.resource_type)}</td>
                 <td data-label="对象" class="mono">${escapeHTML(r.resource_name)}</td>
