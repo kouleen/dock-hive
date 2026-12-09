@@ -50,6 +50,7 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 
 		// 容器管理。
 		api.GET("/nodes/:id/containers", h.listContainers)
+		api.POST("/nodes/:id/containers/create", h.createContainer)
 		api.GET("/nodes/:id/containers/stats", h.containerStatsBatch)
 		api.GET("/nodes/:id/containers/:cid", h.inspectContainer)
 		api.GET("/nodes/:id/containers/:cid/stats", h.containerStatsOne)
@@ -61,6 +62,9 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		api.POST("/nodes/:id/containers/:cid/unpause", h.unpauseContainer)
 		api.POST("/nodes/:id/containers/:cid/rename", h.renameContainer)
 		api.POST("/nodes/:id/containers/:cid/remove", h.removeContainer)
+
+		// 网络（创建容器时选择自定义网络；NetworkMode 填网络名即由 daemon 自动接入）。
+		api.GET("/nodes/:id/networks", h.listNetworks)
 
 		// 镜像管理（镜像名可能含斜杠，删除/详情用查询参数传 imageId 以规避路由通配冲突）。
 		api.GET("/nodes/:id/images", h.listImages)

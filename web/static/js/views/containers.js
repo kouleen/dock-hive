@@ -5,6 +5,7 @@ import {
   formatTime, downloadText,
 } from '../ui.js';
 import { currentNode, onContainerStats } from '../store.js';
+import { openCreateContainer, presetFromInspect } from './container-form.js';
 
 let unsubStats = null;
 let statsNodeId = null;
@@ -52,6 +53,7 @@ export const containersView = {
             <option value="running" ${!showAll ? 'selected' : ''}>仅运行中</option>
           </select>
           <button class="btn btn-sm" id="btnRefresh">刷新</button>
+          <button class="btn btn-sm btn-primary" id="btnCreate">创建容器</button>
         </div>
         <div class="panel-body table-wrap">
           <div id="containerTable"><div class="loading">加载中…</div></div>
@@ -67,6 +69,8 @@ export const containersView = {
       load();
     };
     document.getElementById('btnRefresh').onclick = load;
+    document.getElementById('btnCreate').onclick = () =>
+      openCreateContainer(node, { _title: '创建容器' }, load);
 
     // 指标改由后台采样器经 SSE 推送：先订阅防止种子快照与首条推送之间出现空档，
     // 再读一次内存快照即时填充；结构列表仍按需 load()，彻底移除 stats 定时轮询。
@@ -122,7 +126,7 @@ async function load() {
     }
     box.innerHTML = tableHTML(filtered);
     box.querySelectorAll('[data-act]').forEach((btn) => {
-      btn.onclick = () => handleOp(btn.dataset.act, btn.dataset.id);
+      btn.onclick = () => handleOp(btn.dataset.act, btn.dataset.id, btn.dataset.name);
     });
   } catch (err) {
     box.innerHTML = `<div class="empty"><div class="icon">⚠️</div>${escapeHTML(err.message)}</div>`;
@@ -166,8 +170,9 @@ function tableHTML(rows) {
           <td data-label="创建时间">${formatTime(c.created_at)}</td>
           <td data-label="操作" class="actions-cell">
             <div class="actions">
-              <button class="btn btn-sm" data-act="logs" data-id="${c.id}">日志</button>
+              <button class="btn btn-sm" data-act="logs" data-id="${c.id}" data-name="${escapeHTML(c.name)}">日志</button>
               <button class="btn btn-sm" data-act="detail" data-id="${c.id}">详情</button>
+              <button class="btn btn-sm" data-act="clone" data-id="${c.id}">复制</button>
               ${c.running
                 ? `<button class="btn btn-sm" data-act="stop" data-id="${c.id}">停止</button>
                    <button class="btn btn-sm" data-act="restart" data-id="${c.id}">重启</button>
@@ -175,7 +180,7 @@ function tableHTML(rows) {
                 : `<button class="btn btn-sm" data-act="start" data-id="${c.id}">启动</button>`}
               ${c.state === 'paused' ? `<button class="btn btn-sm" data-act="unpause" data-id="${c.id}">恢复</button>` : ''}
               <button class="btn btn-sm" data-act="rename" data-id="${c.id}">重命名</button>
-              <button class="btn btn-sm btn-danger" data-act="remove" data-id="${c.id}">删除</button>
+              <button class="btn btn-sm btn-danger" data-act="remove" data-id="${c.id}" data-name="${escapeHTML(c.name)}">删除</button>
             </div>
           </td>
         </tr>`;
@@ -195,16 +200,19 @@ function portText(ports) {
   }).join(', ');
 }
 
-async function handleOp(op, id) {
+async function handleOp(op, id, name) {
   const node = currentNode();
   const base = `/nodes/${node.id}/containers/${id}`;
-  if (op === 'logs') return openLogs(node, id);
+  if (op === 'logs') return openLogs(node, id, name);
   if (op === 'detail') return openDetail(node, id);
+  if (op === 'clone') return cloneContainer(node, id);
   if (op === 'rename') return renameContainer(node, id);
   if (op === 'remove') {
+    const shortID = id.slice(0, 12);
+    const target = name ? `${name} (${shortID})` : shortID;
     const force = await confirmDialog({
       title: '删除容器',
-      content: '确认删除该容器？运行中的容器将强制停止后删除，数据卷不会被删除。',
+      content: `确认删除容器 ${target}？运行中的容器将强制停止后删除，数据卷不会被删除。`,
       danger: true, confirmText: '强制删除',
     });
     if (!force) return;
@@ -219,6 +227,16 @@ async function handleOp(op, id) {
     await api.post(`${base}/${op}`);
     toast(`操作 ${op} 已下发`, 'success');
     setTimeout(load, 800);
+  } catch (err) {
+    toast(err.message, 'error', 5000);
+  }
+}
+
+async function cloneContainer(node, id) {
+  try {
+    // 先 inspect 取回完整配置，映射为创建表单预填数据；名称留空由用户填写，避免重名。
+    const detail = await api.get(`/nodes/${node.id}/containers/${id}`);
+    openCreateContainer(node, presetFromInspect(detail), load);
   } catch (err) {
     toast(err.message, 'error', 5000);
   }
@@ -283,11 +301,18 @@ async function openDetail(node, id) {
 }
 
 // ========== 实时日志 ==========
-async function openLogs(node, id) {
+async function openLogs(node, id, name) {
   const body = document.createElement('div');
   body.innerHTML = `
     <div class="log-toolbar">
       <input id="logSearch" placeholder="关键词过滤…"/>
+      <select id="logSince" title="按时间范围过滤">
+        <option value="30" selected>最近30分钟</option>
+        <option value="60">最近1小时</option>
+        <option value="180">最近3小时</option>
+        <option value="360">最近6小时</option>
+        <option value="all">全部</option>
+      </select>
       <label class="switch">
         <input type="checkbox" id="logFollow" checked/>
         <span class="track"></span><span class="switch-label">跟随</span>
@@ -295,6 +320,10 @@ async function openLogs(node, id) {
       <label class="switch">
         <input type="checkbox" id="logTS" checked/>
         <span class="track"></span><span class="switch-label">时间戳</span>
+      </label>
+      <label class="switch">
+        <input type="checkbox" id="logWrap" checked/>
+        <span class="track"></span><span class="switch-label">自动换行</span>
       </label>
       <button class="btn btn-sm" id="logClear">清屏</button>
       <button class="btn btn-sm" id="logDownload">下载</button>
@@ -311,8 +340,10 @@ async function openLogs(node, id) {
   let session = 0;
   // onClose 保证弹窗以任意方式关闭（✕/遮罩/Esc）都断开 follow 流，
   // 否则 EventSource 在后台存活并被浏览器自动重连，网络面板会持续刷 logs 请求。
+  // 标题优先展示容器名称，短 ID 放括号内；名称缺失时回退为短 ID，避免出现空白标题。
+  const shortID = id.slice(0, 12);
   openModal({
-    title: `容器日志 · ${id.slice(0, 12)}`,
+    title: `容器日志 · ${name ? `${name} (${shortID})` : shortID}`,
     body,
     wide: true,
     onClose: () => es?.close(),
@@ -332,6 +363,19 @@ async function openLogs(node, id) {
   // Docker 的 tail 作用于「整个日志文件的最后 N 行」，until 只在该窗口内二次过滤，
   // 固定小 tail 深翻页时窗口够不到更早历史。故每次翻页递增窗口，使其始终覆盖当前最旧行之前。
   let tailWindow = HISTORY_TAIL;
+  // sinceIso 是当前时间窗口起点（RFC3339），空串表示不限制（全部）。
+  // 仅在 reloadHistory 时按下拉选择计算一次，翻页/下载复用同一值，保证浏览期间窗口不漂移。
+  let sinceIso = '';
+  // reloadSeq 标识最近一次 reloadHistory：快速连续切换时间范围时，过期请求凭令牌比对丢弃，
+  // 避免慢响应晚到后把旧窗口的日志插进新窗口（与 SSE session 令牌同一思路）。
+  let reloadSeq = 0;
+  // readSinceIso 把下拉的分钟数换算为 ISO 时间点；「全部」返回空串，由 Docker 服务端硬过滤。
+  const readSinceIso = () => {
+    const mins = Number(body.querySelector('#logSince').value);
+    return Number.isFinite(mins) && mins > 0
+      ? new Date(Date.now() - mins * 60000).toISOString()
+      : '';
+  };
 
   const isPinnedToBottom = () =>
     logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 8;
@@ -445,17 +489,24 @@ async function openLogs(node, id) {
     if (loadingOlder || !hasMoreOlder) return;
     if (!oldestTs) { markNoMore('该日志无时间戳，不支持向前翻页'); return; }
     loadingOlder = true;
+    const token = reloadSeq;
     topHint.textContent = '加载更早日志…';
     tailWindow += HISTORY_PAGE;
     try {
+      // since 与 until 同时下发：Docker 在 [since, until) 区间内过滤，翻页不会越出时间窗口起点。
+      const q = new URLSearchParams({
+        follow: '0', tail: String(tailWindow), timestamps: '1', until: oldestTs,
+      });
+      if (sinceIso) q.set('since', sinceIso);
       const resp = await fetch(eventSourceURL(
-        `/nodes/${node.id}/containers/${id}/logs?follow=0&tail=${tailWindow}&timestamps=1&until=${encodeURIComponent(oldestTs)}`));
+        `/nodes/${node.id}/containers/${id}/logs?${q.toString()}`));
+      if (token !== reloadSeq) return; // 期间已切换时间范围，本次翻页结果作废
       const text = await resp.text();
       const rawLines = text.split('\n').filter(Boolean);
       const added = prependLines(rawLines);
       if (added === 0) {
-        // 递增窗口已覆盖到文件头仍无新增，才是真正触达日志起点。
-        markNoMore();
+        // 递增窗口已覆盖到文件头（或时间窗口起点）仍无新增，才是真正触达边界。
+        markNoMore(sinceIso ? '已到时间范围起点' : '已到最早日志');
         return;
       }
       topHint.textContent = '向上滚动加载更早日志';
@@ -490,27 +541,46 @@ async function openLogs(node, id) {
     jumpBtn.style.display = 'none';
   };
 
-  // 首屏固定带时间戳拉取尾部，用于初始化 until 游标；是否展示时间戳由 showTS 控制。
-  // 历史只由普通 fetch 负责，follow 流 tail=0 不重放历史，二者职责分离，杜绝重复行。
-  try {
-    const resp = await fetch(eventSourceURL(
-      `/nodes/${node.id}/containers/${id}/logs?follow=0&tail=${HISTORY_TAIL}&timestamps=1`));
-    const text = await resp.text();
-    const rawLines = text.split('\n').filter(Boolean);
-    rawLines.forEach((line) => appendLine('stdout', line));
-    for (const line of rawLines) {
-      const { ts } = parseLogLine(stripAnsi(line));
-      if (ts) { oldestTs = ts; break; }
+  // reloadHistory 按当前时间范围重新拉取首屏历史，首次打开与切换下拉时共用。
+  // since 在这一刻固定为 ISO 字符串，后续翻页复用同一窗口边界，避免窗口随翻页滑动。
+  const reloadHistory = async () => {
+    const token = ++reloadSeq;
+    logBox.innerHTML = '';
+    keySet.clear();
+    oldestTs = null;
+    hasMoreOlder = true;
+    tailWindow = HISTORY_TAIL;
+    sinceIso = readSinceIso();
+    topHint.textContent = '向上滚动加载更早日志';
+    updateCount();
+    try {
+      const q = new URLSearchParams({ follow: '0', tail: String(HISTORY_TAIL), timestamps: '1' });
+      if (sinceIso) q.set('since', sinceIso);
+      const resp = await fetch(eventSourceURL(
+        `/nodes/${node.id}/containers/${id}/logs?${q.toString()}`));
+      if (token !== reloadSeq) return; // 又切换了一次范围，本次响应过期，交给最新一次重载
+      const text = await resp.text();
+      const rawLines = text.split('\n').filter(Boolean);
+      rawLines.forEach((line) => appendLine('stdout', line));
+      for (const line of rawLines) {
+        const { ts } = parseLogLine(stripAnsi(line));
+        if (ts) { oldestTs = ts; break; }
+      }
+      if (!oldestTs) {
+        // 区分「时间窗口内无日志」与「日志本身不带时间戳」，避免给出误导性提示。
+        markNoMore(rawLines.length === 0
+          ? (sinceIso ? '该时间范围内暂无日志' : '暂无日志')
+          : '该日志无时间戳，不支持向前翻页');
+      } else if (hasMoreOlder && logBox.scrollHeight <= logBox.clientHeight + 40) {
+        // 首屏行数撑不满日志框时不会产生滚动事件，主动补拉直到填满可视区或触达边界。
+        void loadOlder();
+      }
+    } catch (err) {
+      appendLine('stderr', '历史日志加载失败: ' + err.message);
     }
-    if (!oldestTs) markNoMore('该日志无时间戳，不支持向前翻页');
-    // 首屏行数撑不满日志框时不会产生滚动事件，用户无法靠上滑触发翻页。
-    // 这里主动补拉，直到填满可视区或确认真的没有更早日志，避免短日志弹窗「无反应」。
-    if (hasMoreOlder && logBox.scrollHeight <= logBox.clientHeight + 40) {
-      void loadOlder();
-    }
-  } catch (err) {
-    appendLine('stderr', '历史日志加载失败: ' + err.message);
-  }
+  };
+  // 默认时间范围为最近 30 分钟（下拉默认选中），首屏即按窗口硬过滤。
+  void reloadHistory();
 
   const connect = () => {
     es?.close();
@@ -546,6 +616,10 @@ async function openLogs(node, id) {
     topHint.textContent = '向上滚动加载更早日志';
     updateCount();
   };
+  // 切换时间范围：重新固定 since 并全量重拉首屏；follow 流只推连接后的新日志，天然落在窗口内，无需重连。
+  body.querySelector('#logSince').onchange = () => {
+    void reloadHistory();
+  };
   body.querySelector('#logFollow').onchange = (e) => {
     if (e.target.checked) connect();
     else { es?.close(); es = null; }
@@ -560,9 +634,17 @@ async function openLogs(node, id) {
     applyFilter();
     connect();
   };
+  // 自动换行开关：勾选=折行铺满（默认），取消=每条保持单行、超长部分横向滚动查看。
+  // 仅切换容器 class，渲染模式完全交给 CSS，已加载的日志行与滚动位置都不受影响。
+  body.querySelector('#logWrap').onchange = (e) => {
+    logBox.classList.toggle('nowrap', !e.target.checked);
+  };
   body.querySelector('#logDownload').onclick = async () => {
+    // 下载同样受当前时间窗口约束，保证导出内容与界面过滤口径一致；「全部」时不带 since。
+    const q = new URLSearchParams({ follow: '0', tail: '5000', timestamps: '1', download: '1' });
+    if (sinceIso) q.set('since', sinceIso);
     const resp = await fetch(eventSourceURL(
-      `/nodes/${node.id}/containers/${id}/logs?follow=0&tail=5000&timestamps=1&download=1`));
+      `/nodes/${node.id}/containers/${id}/logs?${q.toString()}`));
     downloadText(`${id.slice(0, 12)}.log`, await resp.text());
   };
 }

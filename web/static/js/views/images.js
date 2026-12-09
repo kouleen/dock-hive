@@ -4,6 +4,7 @@ import {
   openModal, confirmDialog, toast, escapeHTML, formatBytes, formatTime,
 } from '../ui.js';
 import { currentNode } from '../store.js';
+import { openCreateContainer } from './container-form.js';
 
 export const imagesView = {
   async render(el) {
@@ -57,6 +58,7 @@ async function load() {
               <td data-label="引用容器">${img.containers}</td>
               <td data-label="操作" class="actions-cell">
                 <div class="actions">
+                  <button class="btn btn-sm" data-act="run" data-id="${encodeURIComponent(img.id)}">创建容器</button>
                   <button class="btn btn-sm" data-act="detail" data-id="${encodeURIComponent(img.id)}">详情</button>
                   <button class="btn btn-sm btn-danger" data-act="remove" data-id="${encodeURIComponent(img.id)}">删除</button>
                 </div>
@@ -67,13 +69,25 @@ async function load() {
     box.querySelectorAll('button[data-id]').forEach((btn) => {
       btn.onclick = () => {
         const target = images.find((x) => encodeURIComponent(x.id) === btn.dataset.id);
-        if (btn.dataset.act === 'detail') openImageDetail(node, target);
-        else removeImage(btn.dataset.id, target);
+        if (btn.dataset.act === 'detail') return openImageDetail(node, target);
+        if (btn.dataset.act === 'run') return runFromImage(node, target);
+        removeImage(btn.dataset.id, target);
       };
     });
   } catch (err) {
     box.innerHTML = `<div class="empty"><div class="icon">⚠️</div>${escapeHTML(err.message)}</div>`;
   }
+}
+
+// imageRef 选择可用于创建容器的镜像引用：有 tag 用首个 tag，悬空镜像回退完整 ID。
+function imageRef(img) {
+  const tag = img.repo_tags && img.repo_tags[0];
+  return !tag || tag === '<none>:<none>' ? img.id : tag;
+}
+
+// runFromImage 基于镜像打开创建表单，仅预填镜像，其余配置走默认值。
+function runFromImage(node, img) {
+  openCreateContainer(node, { _title: '基于镜像创建容器', image: imageRef(img) });
 }
 
 async function openImageDetail(node, img) {
@@ -128,15 +142,19 @@ async function openImageDetail(node, img) {
 
 async function removeImage(encodedID, img) {
   const node = currentNode();
+  // 展示名取首个 tag；悬空镜像无有效 tag，回退「悬空镜像」，并统一附带括号短 ID 便于辨认。
+  const firstTag = img && img.repo_tags && img.repo_tags[0];
+  const tagName = firstTag && firstTag !== '<none>:<none>' ? firstTag : '悬空镜像';
+  const label = `${tagName} (${img ? img.short_id : ''})`;
   const force = img && img.containers > 0
     ? await confirmDialog({
       title: '强制删除镜像',
-      content: `镜像仍被 ${img.containers} 个容器引用，普通删除会失败。确认强制删除？`,
+      content: `镜像 ${label} 仍被 ${img.containers} 个容器引用，普通删除会失败。确认强制删除？`,
       danger: true, confirmText: '强制删除',
     })
     : await confirmDialog({
       title: '删除镜像',
-      content: '确认删除该镜像？关联的悬空层会一并清理。',
+      content: `确认删除镜像 ${label}？关联的悬空层会一并清理。`,
       danger: true, confirmText: '删除',
     });
   if (!force) return;

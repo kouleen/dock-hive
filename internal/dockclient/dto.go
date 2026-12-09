@@ -8,6 +8,7 @@ import (
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/api/types/network"
 )
 
 // PortMapping 容器端口映射。
@@ -20,17 +21,17 @@ type PortMapping struct {
 
 // ContainerDTO 容器列表/详情统一视图。
 type ContainerDTO struct {
-	ID        string                   `json:"id"`
-	Name      string                   `json:"name"`
-	Image     string                   `json:"image"`
-	ImageID   string                   `json:"image_id"`
-	State     string                   `json:"state"`
-	Status    string                   `json:"status"`
-	Running   bool                     `json:"running"`
-	Ports     []PortMapping            `json:"ports"`
-	Labels    map[string]string        `json:"labels"`
-	CreatedAt time.Time                `json:"created_at"`
-	Stats     *ContainerStats          `json:"stats,omitempty"`
+	ID        string                     `json:"id"`
+	Name      string                     `json:"name"`
+	Image     string                     `json:"image"`
+	ImageID   string                     `json:"image_id"`
+	State     string                     `json:"state"`
+	Status    string                     `json:"status"`
+	Running   bool                       `json:"running"`
+	Ports     []PortMapping              `json:"ports"`
+	Labels    map[string]string          `json:"labels"`
+	CreatedAt time.Time                  `json:"created_at"`
+	Stats     *ContainerStats            `json:"stats,omitempty"`
 	Detail    *container.InspectResponse `json:"detail,omitempty"`
 }
 
@@ -61,6 +62,17 @@ type ImageDTO struct {
 	Dangling bool `json:"dangling"`
 }
 
+// NetworkDTO 节点网络视图，供创建容器时选择接入网络。
+type NetworkDTO struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Driver   string `json:"driver"`
+	Scope    string `json:"scope"`
+	Internal bool   `json:"internal"`
+	// BuiltIn 标记 Docker 预置网络（bridge/host/none），其余为用户自定义网络。
+	BuiltIn bool `json:"built_in"`
+}
+
 // NodeStats 节点级资源汇总。
 type NodeStats struct {
 	CPUPercent float64 `json:"cpu_percent"`
@@ -68,9 +80,9 @@ type NodeStats struct {
 	MemTotal   int64   `json:"mem_total"`
 	MemPercent float64 `json:"mem_percent"`
 	// DockerDataUsage Docker 数据目录占用（镜像层+卷+构建缓存），Docker API 拿不到主机磁盘总量。
-	DockerDataUsage int64 `json:"docker_data_usage"`
-	ContainerCount  int   `json:"container_count"`
-	RunningCount    int   `json:"running_count"`
+	DockerDataUsage int64     `json:"docker_data_usage"`
+	ContainerCount  int       `json:"container_count"`
+	RunningCount    int       `json:"running_count"`
 	SampledAt       time.Time `json:"sampled_at"`
 }
 
@@ -115,6 +127,23 @@ func ToImageDTO(img image.Summary) ImageDTO {
 		dto.RepoTags = []string{"<none>:<none>"}
 	}
 	return dto
+}
+
+// ToNetworkDTO 将 SDK 网络摘要转为前端视图。
+func ToNetworkDTO(n network.Summary) NetworkDTO {
+	return NetworkDTO{
+		ID:       n.ID,
+		Name:     n.Name,
+		Driver:   n.Driver,
+		Scope:    n.Scope,
+		Internal: n.Internal,
+		BuiltIn:  isBuiltInNetwork(n.Name),
+	}
+}
+
+// isBuiltInNetwork 判定是否为 Docker 预置网络；其余名称一律视为用户自定义网络。
+func isBuiltInNetwork(name string) bool {
+	return name == "bridge" || name == "host" || name == "none"
 }
 
 // ParseStats 解析一次 StatsResponse 采样并计算 CPU/内存百分比，算法与 docker CLI 一致。

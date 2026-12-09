@@ -59,7 +59,7 @@ async function load() {
       box.innerHTML = '<div class="empty"><div class="icon">🧾</div>暂无审计记录</div>';
     } else {
       box.innerHTML = `
-        <table class="data">
+        <table class="data audit-table">
           <thead><tr><th>时间</th><th>节点</th><th>资源</th><th>对象</th><th>操作</th><th>结果</th><th>错误信息</th></tr></thead>
           <tbody>
             ${data.items.map((r) => `

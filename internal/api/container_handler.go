@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/kouleen/dock-hive/internal/model"
+	"github.com/kouleen/dock-hive/internal/service"
 )
 
 // containerOp 容器生命周期操作的统一签名。
@@ -43,6 +44,25 @@ func (h *Handler) inspectContainer(c *gin.Context) {
 		return
 	}
 	ok(c, detail)
+}
+
+// createContainer 创建（并按需启动）容器，容器管理/克隆/镜像生成三个入口共用。
+func (h *Handler) createContainer(c *gin.Context) {
+	n, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	var in service.CreateContainerInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		fail(c, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+		return
+	}
+	resp, err := h.svc.CreateContainer(c.Request.Context(), n, in)
+	if err != nil {
+		failErr(c, http.StatusBadGateway, err)
+		return
+	}
+	ok(c, resp)
 }
 
 func (h *Handler) containerStatsBatch(c *gin.Context) {

@@ -206,6 +206,21 @@ table.data .actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
 .muted { color: var(--muted); }
 
+/* 操作审计表：固定表格布局，列宽只由表头声明决定、与单元格内容长度解耦，
+   避免对象列出现超长容器 ID / 镜像 sha256 时撑动整表，导致切换资源过滤后列宽反复跳变。 */
+table.audit-table { table-layout: fixed; }
+/* 固定各短列宽度；对象列(第4列)不设宽，自动吃掉剩余空间成为最宽列。 */
+table.audit-table th:nth-child(1) { width: 150px; } /* 时间 */
+table.audit-table th:nth-child(2) { width: 92px; }  /* 节点 */
+table.audit-table th:nth-child(3) { width: 80px; }  /* 资源 */
+table.audit-table th:nth-child(5) { width: 138px; } /* 操作 */
+table.audit-table th:nth-child(6) { width: 78px; }  /* 结果 */
+table.audit-table th:nth-child(7) { width: 180px; } /* 错误信息 */
+/* 超长无空格 ID 在固定列宽内折行而不是撑列；时间保持单行，徽章禁止逐字竖排。 */
+table.audit-table td { overflow-wrap: anywhere; }
+table.audit-table td:nth-child(1) { white-space: nowrap; }
+table.audit-table .badge { white-space: nowrap; }
+
 /* ========== 空态 / 加载 ========== */
 .empty {
   text-align: center; color: var(--muted);
@@ -265,6 +280,8 @@ body.modal-open { overflow: hidden; }
 .log-toolbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
 /* 仅作用于工具栏直接子级搜索框，避免命中 .switch 内视觉隐藏的 checkbox。 */
 .log-toolbar > input { width: 220px; }
+/* 时间范围下拉按内容自适应，窄屏允许收缩，不挤占开关与按钮。 */
+.log-toolbar > select { width: auto; min-width: 118px; max-width: 46vw; flex: none; }
 .log-wrap { position: relative; }
 .log-top-hint {
   text-align: center; font-size: 12px; color: #64748b;
@@ -304,6 +321,10 @@ body.modal-open { overflow: hidden; }
 .log-line.stderr { color: #fca5a5; }
 .log-line.hide { display: none; }
 .log-line .ts { color: #64748b; margin-right: 6px; }
+/* 单行模式（关闭「自动换行」）：每条日志保持一行不折行，超长部分由日志框横向滚动。
+   width:max-content + min-width:100% 让短行仍铺满、长行撑开，分隔线随最长行延伸。 */
+.log-box.nowrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.log-box.nowrap .log-line { white-space: pre; overflow-wrap: normal; width: max-content; min-width: 100%; }
 .log-jump-bottom {
   position: absolute; right: 16px; bottom: 16px;
   padding: 6px 14px; font-size: 12.5px; border-radius: 16px;
@@ -311,6 +332,61 @@ body.modal-open { overflow: hidden; }
   box-shadow: 0 4px 14px rgba(15, 23, 42, .18); cursor: pointer;
 }
 .log-jump-bottom:hover { background: var(--gray-weak); }
+
+/* ========== 创建容器表单 ========== */
+.form-section {
+  font-size: 13px; font-weight: 600; color: var(--text-2);
+  margin: 16px 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border);
+}
+/* 短字段两列并排，窄屏由媒体查询压成单列。 */
+.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+.cf-switches { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 6px; }
+
+/* ========== 网络多选 ========== */
+.net-field { margin-top: 14px; }
+.net-field > span { display: block; font-size: 13px; color: var(--text-2); margin-bottom: 6px; font-weight: 500; }
+.net-field .hint { font-weight: 400; color: var(--muted); font-size: 12px; margin-top: 4px; }
+.net-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; min-height: 24px; }
+.net-empty { color: var(--muted); font-size: 12.5px; align-self: center; }
+.net-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 6px 4px 10px; border-radius: var(--radius-sm);
+  background: var(--primary-weak); border: 1px solid #cdddff;
+  font-size: 13px; color: var(--primary);
+}
+.net-chip.pending { background: var(--amber-weak); border-color: #f0d9a8; color: var(--amber); }
+.net-chip-name { font-weight: 600; }
+.net-chip-tag { font-style: normal; font-size: 11px; padding: 1px 6px; border-radius: 999px; background: rgba(217, 119, 6, .14); }
+.net-chip-del {
+  border: 0; background: transparent; color: inherit; cursor: pointer;
+  font-size: 15px; line-height: 1; padding: 0 2px; opacity: .6;
+}
+.net-chip-del:hover { opacity: 1; }
+.net-picker { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.net-option {
+  display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  padding: 7px 12px; border-radius: var(--radius-sm); cursor: pointer;
+  border: 1px solid var(--border); background: var(--card); color: var(--text);
+  font-size: 13px; transition: border-color .15s, background .15s, color .15s;
+}
+.net-option small { color: var(--muted); font-size: 11px; }
+.net-option:hover:not(:disabled) { border-color: var(--primary); }
+.net-option.selected { background: var(--primary); border-color: var(--primary); color: #fff; }
+.net-option.selected small { color: rgba(255, 255, 255, .82); }
+.net-option.disabled, .net-option:disabled { opacity: .45; cursor: not-allowed; background: var(--gray-weak); }
+.net-add { display: flex; gap: 8px; }
+.net-add input { flex: 1; min-width: 0; }
+
+/* 动态行：端口 5 列、挂载 4 列，列间留窄缝；删除按钮固定窄宽。 */
+.dynamic-rows { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
+.dyn-row {
+  display: grid; gap: 8px; align-items: center;
+  grid-template-columns: 1fr 1fr 1fr 92px 38px;
+}
+.dyn-row.bind-row { grid-template-columns: 1fr 1fr auto 38px; }
+.dyn-row input, .dyn-row select { padding: 8px 10px; }
+.dyn-ro { white-space: nowrap; }
+.dyn-del { flex: none; }
 
 /* ========== 详情抽屉 ========== */
 .detail-grid { display: grid; grid-template-columns: 120px 1fr; gap: 8px 14px; font-size: 13px; }
@@ -352,4 +428,7 @@ pre.code-block {
   }
   table.data td.actions-cell { justify-content: flex-start; }
   .modal-mask { padding: 16px 10px; }
+  /* 创建表单：短字段与动态行在窄屏压成两列网格，避免输入框过窄。 */
+  .form-grid { grid-template-columns: 1fr; }
+  .dyn-row, .dyn-row.bind-row { grid-template-columns: 1fr 1fr; }
 }
