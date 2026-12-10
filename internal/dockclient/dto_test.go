@@ -105,3 +105,61 @@ func TestToContainerDTO(t *testing.T) {
 		t.Fatalf("端口映射解析错误: %+v", dto.Ports)
 	}
 }
+
+func TestAttachContainerMeta(t *testing.T) {
+	id1 := "035f9fcc9536667261c046b60f1a2b3c4d5e6f70a8b9c0d1e2f3a4b5c6d7e8f9"
+	id2 := "15de74936225a85098b5b3e43f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a"
+	result := map[string]*ContainerStats{
+		id1: {CPUPercent: 1},
+		id2: {CPUPercent: 2},
+	}
+	list := []container.Summary{
+		{ID: id1, Names: []string{"/nginx-proxy"}},
+		{ID: id2, Names: nil}, // 无名容器回退 ID
+	}
+
+	AttachContainerMeta(result, list)
+
+	if got := result[id1].Name; got != "nginx-proxy" {
+		t.Fatalf("名称应去掉前导斜杠, got %q", got)
+	}
+	if got := result[id1].ShortID; got != id1[:12] {
+		t.Fatalf("短 ID 应为前 12 位, got %q", got)
+	}
+	if got := result[id2].Name; got != id2 {
+		t.Fatalf("Names 为空时名称应回退完整 ID, got %q", got)
+	}
+	if got := result[id2].ShortID; got != id2[:12] {
+		t.Fatalf("短 ID = %q, want %q", got, id2[:12])
+	}
+}
+
+func TestAttachContainerMetaPartialAndGuard(t *testing.T) {
+	id := "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+	orphanID := "ffffffff1234567890abcdef1234567890abcdef1234567890abcdef1234"
+	result := map[string]*ContainerStats{
+		id:       {},
+		orphanID: {Name: "keep"}, // 已从列表消失的容器，元数据必须保持原样
+	}
+	// 列表只含 id；含列表中存在但 result 没有的容器时也不得新建条目。
+	list := []container.Summary{
+		{ID: id, Names: []string{"/web"}},
+		{ID: "9999999999999999999999999999999999999999999999999999999999999999", Names: []string{"/ghost"}},
+	}
+
+	AttachContainerMeta(result, list)
+
+	if result[id].Name != "web" {
+		t.Fatalf("正常容器名称回填错误: %q", result[id].Name)
+	}
+	if result[orphanID].Name != "keep" {
+		t.Fatal("列表中已消失的容器不应被改写")
+	}
+	if len(result) != 2 {
+		t.Fatalf("不得为列表独有容器新建采样条目, len=%d", len(result))
+	}
+
+	// 空列表/空结果均不得 panic。
+	AttachContainerMeta(result, nil)
+	AttachContainerMeta(map[string]*ContainerStats{}, list)
+}

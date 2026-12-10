@@ -11,6 +11,7 @@ import (
 	"github.com/kouleen/dock-hive/internal/config"
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/event"
+	"github.com/kouleen/dock-hive/internal/metrics"
 	"github.com/kouleen/dock-hive/internal/model"
 	"github.com/kouleen/dock-hive/internal/service"
 	"github.com/kouleen/dock-hive/internal/store"
@@ -44,16 +45,21 @@ func (e ContainerStatsEnvelope) EventNodeID() uint { return e.NodeID }
 
 // Sampler 后台采样器：定时采样、内存缓存、SSE 广播三位一体。
 type Sampler struct {
-	cfg    *config.Config
-	store  *store.Store
-	svc    nodeSampler
-	broker *event.Broker
+	cfg     *config.Config
+	store   *store.Store
+	svc     nodeSampler
+	broker  *event.Broker
+	history *metrics.Engine
 
 	mu             sync.RWMutex
 	nodeStats      map[uint]*dockclient.NodeStats
 	containerStats map[uint]map[string]*dockclient.ContainerStats
 	sampledAt      map[uint]time.Time
 }
+
+// SetHistoryEngine 注入指标历史环形缓冲引擎。未注入时采样链路照常工作，
+// 仅历史查询返回空序列，便于旧单测以结构体字面量构造 Sampler。
+func (s *Sampler) SetHistoryEngine(e *metrics.Engine) { s.history = e }
 
 // New 创建采样器。
 func New(cfg *config.Config, st *store.Store, svc *service.Service, b *event.Broker) *Sampler {
@@ -132,6 +138,13 @@ func (s *Sampler) sampleOne(ctx context.Context, n *model.Node) {
 	s.sampledAt[n.ID] = sample.NodeStats.SampledAt
 	s.mu.Unlock()
 
+	// 追加进程内历史序列（环形缓冲自带锁，与快照缓存互不嵌套）；
+	// 容器帧同时按本轮运行集合 prune 已消失容器，保证内存有界。
+	if s.history != nil {
+		s.history.AppendNode(n.ID, sample.NodeStats)
+		s.history.AppendContainers(n.ID, sample.ContainerStats)
+	}
+
 	s.broker.Publish(event.Event{
 		Type: event.TypeNodeStats,
 		Data: NodeStatsEnvelope{NodeID: n.ID, Stats: sample.NodeStats},
@@ -150,13 +163,18 @@ func (s *Sampler) sampleOne(ctx context.Context, n *model.Node) {
 // 在线但本轮采样失败的节点不在此清理，其上次成功值得以保留。
 func (s *Sampler) prune(online map[uint]struct{}) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for id := range s.nodeStats {
 		if _, ok := online[id]; !ok {
 			delete(s.nodeStats, id)
 			delete(s.containerStats, id)
 			delete(s.sampledAt, id)
 		}
+	}
+	s.mu.Unlock()
+
+	// 历史引擎持独立锁，在采样锁之外清理，避免与 HTTP 读历史互相阻塞。
+	if s.history != nil {
+		s.history.PruneNodes(online)
 	}
 }
 
@@ -168,5 +186,22 @@ func (s *Sampler) Snapshot(nodeID uint) (*dockclient.NodeStats, map[string]*dock
 	return s.nodeStats[nodeID], s.containerStats[nodeID], s.sampledAt[nodeID]
 }
 
-// 编译期保证 Sampler 满足 service.SnapshotProvider，可被注入 Service。
-var _ service.SnapshotProvider = (*Sampler)(nil)
+// MetricsHistory 实现 service.HistoryProvider，返回节点环形缓冲中的历史序列拷贝。
+// 未注入历史引擎或该节点从无成功采样时，返回空切片/空 map（非 null），
+// 与「重启后历史为空」的内存态口径一致。
+func (s *Sampler) MetricsHistory(nodeID uint) dockclient.MetricsHistory {
+	empty := dockclient.MetricsHistory{
+		NodeStats:      []*dockclient.NodeStats{},
+		ContainerStats: map[string][]*dockclient.ContainerStats{},
+	}
+	if s.history == nil {
+		return empty
+	}
+	return s.history.Snapshot(nodeID)
+}
+
+// 编译期保证 Sampler 满足 service 的两个提供者接口，可被注入 Service。
+var (
+	_ service.SnapshotProvider = (*Sampler)(nil)
+	_ service.HistoryProvider  = (*Sampler)(nil)
+)

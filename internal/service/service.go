@@ -20,6 +20,7 @@ type Service struct {
 	manager   *dockclient.Manager
 	broker    *event.Broker
 	snapshots SnapshotProvider
+	history   HistoryProvider
 
 	// 认证相关：内存会话与验证码缓存，进程重启即失效（用户确认的设计）。
 	sessions    *auth.ExpireMap[string, Session]
@@ -66,6 +67,22 @@ func (s *Service) Snapshot(nodeID uint) (*dockclient.NodeStats, map[string]*dock
 		return nil, nil, time.Time{}
 	}
 	return s.snapshots.Snapshot(nodeID)
+}
+
+// SetHistoryProvider 注入持有环形缓冲的采样器，使 HTTP 层能查询节点历史序列。
+func (s *Service) SetHistoryProvider(p HistoryProvider) { s.history = p }
+
+// MetricsHistory 返回某节点的历史指标序列；未接入采样器时返回空切片/空 map（非 null），
+// 前端据此显示「采集中」空态而非伪造零值点。
+func (s *Service) MetricsHistory(nodeID uint) dockclient.MetricsHistory {
+	empty := dockclient.MetricsHistory{
+		NodeStats:      []*dockclient.NodeStats{},
+		ContainerStats: map[string][]*dockclient.ContainerStats{},
+	}
+	if s.history == nil {
+		return empty
+	}
+	return s.history.MetricsHistory(nodeID)
 }
 
 // recordAudit 写入一条审计日志并广播审计事件；审计自身失败不阻断主流程。

@@ -39,6 +39,11 @@ type ContainerDTO struct {
 
 // ContainerStats 单次采样的资源占用。
 type ContainerStats struct {
+	// Name 容器名称（不带前导 /），由 StatsBatch 从 ContainerList 结果填充，
+	// 让监控卡片直接展示可读名称而非 64 位 ID；采样失败或名称缺失时为空串。
+	Name string `json:"name"`
+	// ShortID 12 位短 ID，名称不可得时前端回退展示用。
+	ShortID    string    `json:"short_id"`
 	CPUPercent float64   `json:"cpu_percent"`
 	MemUsage   int64     `json:"mem_usage"`
 	MemLimit   int64     `json:"mem_limit"`
@@ -126,10 +131,32 @@ type NodeStats struct {
 	MemTotal   int64   `json:"mem_total"`
 	MemPercent float64 `json:"mem_percent"`
 	// DockerDataUsage Docker 数据目录占用（镜像层+卷+构建缓存），Docker API 拿不到主机磁盘总量。
-	DockerDataUsage int64     `json:"docker_data_usage"`
-	ContainerCount  int       `json:"container_count"`
-	RunningCount    int       `json:"running_count"`
-	SampledAt       time.Time `json:"sampled_at"`
+	DockerDataUsage int64 `json:"docker_data_usage"`
+	// Host 宿主机真实资源指标，仅 SSH 节点经主机命令通道采集可得；
+	// 非 SSH 节点或采集失败时为 nil，前端回退上面的 Docker 容器聚合口径，绝不伪造零值。
+	Host           *HostStats `json:"host"`
+	ContainerCount int        `json:"container_count"`
+	RunningCount   int        `json:"running_count"`
+	SampledAt      time.Time  `json:"sampled_at"`
+}
+
+// HostStats 宿主机维度真实资源指标（/proc、df 口径），与容器聚合口径并列存在。
+type HostStats struct {
+	CPUPercent  float64 `json:"cpu_percent"`
+	MemUsage    int64   `json:"mem_usage"`
+	MemTotal    int64   `json:"mem_total"`
+	MemPercent  float64 `json:"mem_percent"`
+	DiskTotal   int64   `json:"disk_total"`
+	DiskUsage   int64   `json:"disk_usage"`
+	DiskPercent float64 `json:"disk_percent"`
+}
+
+// MetricsHistory 节点历史指标查询结果：节点级点序列 + 当前各运行容器的点序列。
+// 仅承载进程内环形缓冲的拷贝，进程重启后为空切片/空 map 而非 null（内存态是预期行为）；
+// 不可得字段沿用各 DTO 的哨兵口径，不在这里补零或伪造。
+type MetricsHistory struct {
+	NodeStats      []*NodeStats                 `json:"node_stats"`
+	ContainerStats map[string][]*ContainerStats `json:"container_stats"`
 }
 
 // ToContainerDTO 将 SDK 返回值转为前端视图。
@@ -293,6 +320,28 @@ func ParseStats(s container.StatsResponse) *ContainerStats {
 		}
 	}
 	return stats
+}
+
+// AttachContainerMeta 用 ContainerList 摘要把容器名称与短 ID 回填到采样结果，
+// 使监控卡片展示可读名称而非裸 64 位 ID。纯函数无 IO，列表里缺失的容器保持原样，
+// 采样结果中存在但列表已消失的容器也不动（由上层 prune 负责）。
+func AttachContainerMeta(result map[string]*ContainerStats, list []container.Summary) {
+	for _, c := range list {
+		st, ok := result[c.ID]
+		if !ok {
+			continue
+		}
+		st.Name = firstNonEmpty(c.Names, c.ID)
+		st.ShortID = shortContainerID(c.ID)
+	}
+}
+
+// shortContainerID 取容器 ID 前 12 位，与 docker ps 及前端容器列表的短 ID 口径一致。
+func shortContainerID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
 }
 
 // PortString 生成人类可读的端口映射文本，供表格紧凑展示。

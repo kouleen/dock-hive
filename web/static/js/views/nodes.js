@@ -141,6 +141,19 @@ function handleNodeStats(payload) {
 }
 
 function nodeStatsHTML(s) {
+  // SSH 节点带宿主机真实指标（host）：CPU/内存/磁盘以主机口径为主，
+  // Docker 容器聚合口径降级为副文本；非 SSH 节点 host 为 null，完全沿用旧渲染。
+  if (s.host) {
+    const h = s.host;
+    return `
+    ${meterLine('CPU', h.cpu_percent, h.cpu_percent.toFixed(1) + '%')}
+    ${meterLine('内存', h.mem_percent, `${formatBytes(h.mem_usage)} / ${formatBytes(h.mem_total)}`)}
+    ${meterLine('磁盘', h.disk_percent, `${formatBytes(h.disk_usage)} / ${formatBytes(h.disk_total)}`)}
+    <div class="muted" style="font-size:12px;margin-top:4px">
+      容器 ${s.container_count} 个 · 运行 ${s.running_count} 个
+    </div>
+    <div class="muted" style="font-size:12px">Docker 数据 ${formatBytes(s.docker_data_usage)} 占用</div>`;
+  }
   return `
     ${meterLine('CPU', s.cpu_percent, s.cpu_percent.toFixed(1) + '%')}
     ${meterLine('内存', s.mem_percent, `${formatBytes(s.mem_usage)} / ${formatBytes(s.mem_total)}`)}

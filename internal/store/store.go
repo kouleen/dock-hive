@@ -34,11 +34,16 @@ func Open(dbPath string) (*Store, error) {
 	if err := db.AutoMigrate(
 		&model.Node{}, &model.AuditLog{},
 		&model.Role{}, &model.User{}, &model.RoleNode{}, &model.UserNode{},
+		&model.AlertRule{}, &model.AlertEvent{},
 	); err != nil {
 		return nil, fmt.Errorf("数据库迁移失败: %w", err)
 	}
 	if err := SeedRoles(db); err != nil {
 		return nil, fmt.Errorf("内置角色播种失败: %w", err)
+	}
+	// SeedRoles 对已存在角色跳过，新增权限点靠独立的并集补齐对老库生效。
+	if err := BackfillBuiltInRolePermissions(db); err != nil {
+		return nil, fmt.Errorf("内置角色权限补齐失败: %w", err)
 	}
 	return &Store{DB: db}, nil
 }

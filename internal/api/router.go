@@ -57,6 +57,8 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		secured.GET("/nodes/:id/detail", h.requirePermission(auth.PermNodeView), h.nodeDetail)
 		secured.GET("/nodes/:id/stats", h.requirePermission(auth.PermNodeView), h.nodeStats)
 		secured.GET("/nodes/:id/sampling", h.requirePermission(auth.PermNodeView), h.samplingSnapshot)
+		// 监控告警：节点历史指标曲线，挂监控查看权限，静态段 metrics 与 containers/networks 平级。
+		secured.GET("/nodes/:id/metrics/history", h.requirePermission(auth.PermMonitorView), h.metricsHistory)
 		// 节点 owner 转移：管理员专用（handler 内再做 admin 双重校验）。
 		secured.PUT("/nodes/:id/owner", h.requirePermission(auth.PermUserManage), h.transferNodeOwner)
 
@@ -112,6 +114,17 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 
 		// 审计日志。
 		secured.GET("/audit", h.requirePermission(auth.PermAuditView), h.listAudit)
+
+		// 告警事件：分页查询挂 monitor:view，非 admin 强制节点 scope 过滤（service 层）。
+		secured.GET("/alerts", h.requirePermission(auth.PermMonitorView), h.listAlertEvents)
+
+		// 告警规则：查看挂 monitor:view，增删改/启停挂 monitor:manage；
+		// 节点 scope 与全局规则 admin 限制在 service 层二次校验。
+		secured.GET("/alerts/rules", h.requirePermission(auth.PermMonitorView), h.listAlertRules)
+		secured.POST("/alerts/rules", h.requirePermission(auth.PermMonitorManage), h.createAlertRule)
+		secured.PUT("/alerts/rules/:id", h.requirePermission(auth.PermMonitorManage), h.updateAlertRule)
+		secured.DELETE("/alerts/rules/:id", h.requirePermission(auth.PermMonitorManage), h.deleteAlertRule)
+		secured.POST("/alerts/rules/:id/toggle", h.requirePermission(auth.PermMonitorManage), h.toggleAlertRule)
 	}
 
 	// 静态前端（go:embed 打包进单二进制）。

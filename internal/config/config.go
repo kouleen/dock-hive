@@ -38,6 +38,13 @@ type Config struct {
 	SMTPUser     string
 	SMTPPassword string
 	SMTPFrom     string
+	// MetricsHistoryWindow 节点/容器指标在进程内环形缓冲中保留的时间窗口，默认 60m；
+	// 仅内存态，进程重启后曲线历史清空，告警事件不受影响（落 SQLite）。
+	MetricsHistoryWindow time.Duration
+	// AlertWebhookURL 告警 Webhook 通道的全局接收地址；为空表示该通道未配置，启用时安全跳过。
+	AlertWebhookURL string
+	// AlertEmailTo 告警邮件收件人，逗号分隔；为空时回退发给启用中的 admin 邮箱。
+	AlertEmailTo string
 }
 
 // Load 从环境变量读取配置，缺省时使用内置默认值。
@@ -58,6 +65,9 @@ func Load() *Config {
 		SMTPUser:               getenv("DOCKHIVE_SMTP_USER", ""),
 		SMTPPassword:           getenv("DOCKHIVE_SMTP_PASSWORD", ""),
 		SMTPFrom:               getenv("DOCKHIVE_SMTP_FROM", ""),
+		MetricsHistoryWindow:   loadMetricsHistoryWindow(),
+		AlertWebhookURL:        getenv("DOCKHIVE_ALERT_WEBHOOK_URL", ""),
+		AlertEmailTo:           getenv("DOCKHIVE_ALERT_EMAIL_TO", ""),
 	}
 }
 
@@ -108,6 +118,16 @@ func loadSampleInterval() time.Duration {
 		return d
 	}
 	return defaultInterval
+}
+
+// loadMetricsHistoryWindow 读取指标环形缓冲的历史保留窗口，默认 60m；
+// 非法格式或非正值回退默认，避免换算出零/负容量导致缓冲不可用。
+func loadMetricsHistoryWindow() time.Duration {
+	const defaultWindow = 60 * time.Minute
+	if d := getdur("DOCKHIVE_METRICS_HISTORY_WINDOW", defaultWindow); d > 0 {
+		return d
+	}
+	return defaultWindow
 }
 
 func getenv(key, def string) string {

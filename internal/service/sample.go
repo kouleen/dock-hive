@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/docker/docker/api/types"
 
 	"github.com/kouleen/dock-hive/internal/dockclient"
+	"github.com/kouleen/dock-hive/internal/hoststats"
 	"github.com/kouleen/dock-hive/internal/model"
 )
 
@@ -15,6 +17,12 @@ import (
 // 不反向依赖 sampler 包，避免形成循环引用。
 type SnapshotProvider interface {
 	Snapshot(nodeID uint) (node *dockclient.NodeStats, containers map[string]*dockclient.ContainerStats, sampledAt time.Time)
+}
+
+// HistoryProvider 由持有指标环形缓冲的后台采样器实现，供 HTTP 层查询节点历史序列。
+// 与 SnapshotProvider 同理只定义在 service 侧，避免 service 反向依赖 sampler/metrics 包。
+type HistoryProvider interface {
+	MetricsHistory(nodeID uint) dockclient.MetricsHistory
 }
 
 // NodeSample 单节点一次采样的双份产出：节点级汇总 + 每个运行容器的明细。
@@ -27,8 +35,8 @@ type NodeSample struct {
 
 // SampleNode 对单个节点做一次完整采样，复用同一批容器 stats 同时算出节点汇总，
 // 避免节点卡片与容器表格分别触发 StatsBatch 造成双倍 SSH 往返。
-// 整轮受 StatsTimeout 约束；StatsBatch/DiskUsage 的局部失败按部分结果容忍，
-// 与原 NodeStats 的宽松口径保持一致。
+// 整轮受 StatsTimeout 约束；容器批次、Docker 磁盘占用、主机指标三条支路并发执行、
+// 各自失败互不阻断（部分结果容忍），任何一路异常都不会拖垮其余指标。
 func (s *Service) SampleNode(ctx context.Context, n *model.Node) (*NodeSample, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.StatsTimeout)
 	defer cancel()
@@ -46,18 +54,72 @@ func (s *Service) SampleNode(ctx context.Context, n *model.Node) (*NodeSample, e
 		return nil, err
 	}
 
-	// 限并发容器采样（内部再套 StatsTimeout，取父子超时的较小值）。
-	// 失败时按空批次处理，节点仍可返回主机维度信息。
-	batch, batchErr := s.StatsBatch(ctx, n)
-	if batchErr != nil || batch == nil {
-		batch = map[string]*dockclient.ContainerStats{}
+	var (
+		wg sync.WaitGroup
+
+		batch map[string]*dockclient.ContainerStats
+
+		dockerDataUsage int64
+
+		host *dockclient.HostStats
+	)
+
+	// 支路一：限并发容器采样。失败按空批次处理，节点仍可返回主机维度信息。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		b, err := s.StatsBatch(ctx, n)
+		if err != nil || b == nil {
+			batch = map[string]*dockclient.ContainerStats{}
+			return
+		}
+		batch = b
+	}()
+
+	// 支路二：Docker 数据目录占用（镜像层 + 构建缓存 + 卷）。
+	// 与容器批次并发而非排在其后：容器很多的慢节点上，串行时 StatsBatch 会吃满
+	// StatsTimeout 预算，DiskUsage 拿到已超时的 ctx 必然失败且错误被吞，磁盘恒为 0。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		usage, err := cli.DiskUsage(ctx, types.DiskUsageOptions{})
+		if err != nil {
+			return
+		}
+		total := usage.LayersSize
+		for _, bc := range usage.BuildCache {
+			total += bc.Size
+		}
+		for _, v := range usage.Volumes {
+			if v.UsageData != nil {
+				total += v.UsageData.Size
+			}
+		}
+		dockerDataUsage = total
+	}()
+
+	// 支路三：宿主机真实指标，仅 SSH 节点具备主机命令通道；
+	// 其他模式直接跳过，Host 保持 nil，前端回退 Docker 口径。
+	if n.Mode == model.NodeModeSSH {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hs, err := hoststats.Collect(ctx, s.manager, n)
+			if err != nil || hs == nil {
+				return
+			}
+			host = toHostStats(hs)
+		}()
 	}
+	wg.Wait()
 
 	nodeStats := &dockclient.NodeStats{
-		MemTotal:       info.MemTotal,
-		ContainerCount: info.Containers,
-		RunningCount:   info.ContainersRunning,
-		SampledAt:      time.Now(),
+		MemTotal:        info.MemTotal,
+		DockerDataUsage: dockerDataUsage,
+		Host:            host,
+		ContainerCount:  info.Containers,
+		RunningCount:    info.ContainersRunning,
+		SampledAt:       time.Now(),
 	}
 	var cpuSum float64
 	var memSum int64
@@ -73,24 +135,40 @@ func (s *Service) SampleNode(ctx context.Context, n *model.Node) (*NodeSample, e
 		nodeStats.MemPercent = float64(memSum) / float64(info.MemTotal) * 100
 	}
 
-	// Docker 数据目录占用：镜像层 + 构建缓存 + 卷（空 Types 返回全部类型）。
-	// 失败不阻断采样，磁盘卡片沿用上一次成功值或显示 0。
-	if usage, err := cli.DiskUsage(ctx, types.DiskUsageOptions{}); err == nil {
-		total := usage.LayersSize
-		for _, bc := range usage.BuildCache {
-			total += bc.Size
-		}
-		for _, v := range usage.Volumes {
-			if v.UsageData != nil {
-				total += v.UsageData.Size
-			}
-		}
-		nodeStats.DockerDataUsage = total
-	}
-
 	return &NodeSample{
 		NodeID:         n.ID,
 		NodeStats:      nodeStats,
 		ContainerStats: batch,
 	}, nil
+}
+
+// toHostStats 把主机命令采集结果换算为对外 DTO：内存已用量 = 总量 - 可用量，
+// 百分比统一夹在 [0,100]，任何异常输入都不产生超界或负值。
+func toHostStats(hs *hoststats.Stats) *dockclient.HostStats {
+	out := &dockclient.HostStats{
+		CPUPercent: clampPercent(hs.CPUPercent),
+		MemTotal:   hs.MemTotal,
+		MemUsage:   hs.MemTotal - hs.MemAvailable,
+		DiskTotal:  hs.DiskTotal,
+		DiskUsage:  hs.DiskUsage,
+	}
+	if hs.MemTotal > 0 {
+		out.MemPercent = clampPercent(float64(out.MemUsage) / float64(hs.MemTotal) * 100)
+	}
+	if hs.DiskTotal > 0 {
+		out.DiskPercent = clampPercent(float64(hs.DiskUsage) / float64(hs.DiskTotal) * 100)
+	}
+	return out
+}
+
+// clampPercent 把百分比夹在 [0,100]，防止采集抖动产生超界值撑爆前端进度条。
+func clampPercent(v float64) float64 {
+	switch {
+	case v < 0:
+		return 0
+	case v > 100:
+		return 100
+	default:
+		return v
+	}
 }

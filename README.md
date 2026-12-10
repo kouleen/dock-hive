@@ -12,9 +12,10 @@
 
 - **多节点纳管**：一台面板统一管理多台 Docker 主机，支持 4 种接入方式（unix socket / 明文 TCP / TLS / SSH 隧道），复用同一套 Docker SDK。
 - **资源管理**：容器（生命周期、创建/克隆/从镜像生成、日志流）、镜像（拉取/详情/清理/删除）、网络（创建/删除/连接/断开/详情）、数据卷（创建/删除/详情）。
-- **账号与权限（RBAC）**：邮箱注册（SMTP 验证码）、登录会话、12 个权限点、3 个内置角色、自定义角色、用户/角色两级节点授权、节点级资源隔离。
+- **账号与权限（RBAC）**：邮箱注册（SMTP 验证码）、登录会话、14 个权限点、3 个内置角色、自定义角色、用户/角色两级节点授权、节点级资源隔离。
 - **操作审计**：所有变更类操作落库并经 SSE 实时推送，记录操作人（Actor）、节点、资源、结果与错误信息；只读查询不记录。
-- **实时监控**：后台采样器定时采集在线节点与容器指标，写入内存缓存并通过 SSE 广播，取代前端定时轮询。
+- **实时监控**：后台采样器定时采集在线节点与容器指标，写入进程内有界环形缓冲（默认保留 60 分钟）并通过 SSE 广播，前端零依赖内联 SVG 曲线实时刷新，无定时轮询。
+- **告警引擎**：7 类指标（节点离线、节点 CPU/内存/Docker 占用、容器 CPU/内存、容器异常退出）的静态阈值规则，支持持续时长判定、firing/resolved 状态机、冷却抑制与重启基准重建；三通道通知（面板内 SSE、邮件、Webhook），告警事件落 SQLite 并分页查询。
 - **响应式前端**：浅色简约主题、移动端汉堡菜单、表格窄屏转卡片；自定义 toast/弹窗，无原生 `alert`。
 
 ---
@@ -26,17 +27,21 @@
 | `main.go` | 装配配置、存储、客户端管理器、事件总线、心跳监控、采样器与 HTTP 服务；信号驱动的优雅退出。 |
 | `internal/config` | 全部运行参数从环境变量读取并给默认值，禁止硬编码（见下文环境变量表）。 |
 | `internal/store` | GORM + 纯 Go SQLite 连接（开启 WAL、`busy_timeout=5000`）、`AutoMigrate` 建表、内置角色幂等播种。 |
-| `internal/model` | 持久化模型：`Node`、`AuditLog`、`Role`、`User`、`RoleNode`、`UserNode`，以及节点脱敏视图 `SafeNode` 与请求 DTO `NodeInput`。 |
-| `internal/auth` | `passwords.go`（bcrypt 哈希/校验）、`email.go`（基于 `net/smtp` 的验证码发信）、`expiremap.go`（泛型 TTL 内存缓存）、`permissions.go`（12 个权限点与分组目录）。 |
+| `internal/model` | 持久化模型：`Node`、`AuditLog`、`Role`、`User`、`RoleNode`、`UserNode`、`AlertRule`、`AlertEvent`，以及节点脱敏视图 `SafeNode`、请求 DTO `NodeInput`/`AlertRuleInput` 与对外视图 `AlertRuleView`/`AlertEventView`。 |
+| `internal/auth` | `passwords.go`（bcrypt 哈希/校验）、`email.go`（基于 `net/smtp` 的验证码与通用邮件发送）、`expiremap.go`（泛型 TTL 内存缓存）、`permissions.go`（14 个权限点与分组目录）。 |
 | `internal/dockclient` | `factory.go` 按 4 种模式构建 Docker 客户端；`manager.go` 客户端缓存与失效；`dto.go` SDK 类型到前端 DTO 的映射。 |
-| `internal/event` | 进程内发布订阅 `Broker`，定义 SSE 事件类型与 `NodeScoped` 节点归属接口。 |
+| `internal/event` | 进程内发布订阅 `Broker`，定义 SSE 事件类型（含 `alert`）与 `NodeScoped` 节点归属接口。 |
 | `internal/monitor` | 节点心跳循环：定时 Ping，连续失败达到阈值才判定离线并销毁底层连接。 |
-| `internal/sampler` | 后台采样循环：定时采样在线节点/容器指标 → 内存缓存 → SSE 广播。 |
-| `internal/service` | 业务编排层：认证（`auth.go`）、节点作用域（`scope.go`）、节点/容器/镜像/网络/卷/用户管理、审计落库。 |
+| `internal/sampler` | 后台采样循环：定时采样在线节点/容器指标 → 内存缓存与历史引擎 → SSE 广播。 |
+| `internal/metrics` | 泛型有界环形缓冲与按节点/容器组织的历史引擎；容量由「历史窗口/采样间隔」换算并夹在 `[10,10000]`，纯内存态、重启清空。 |
+| `internal/hoststats` | SSH 主机命令通道采集宿主机真实指标：一次会话读取 `/proc/stat`（300ms 双采样算 CPU 增量）、`/proc/meminfo`（MemAvailable，老内核回退 Free+Buffers+Cached）、`df -Pk /`（根分区容量），解析全为纯函数并带单测。 |
+| `internal/alert` | 告警评估引擎：订阅事件总线消费采样/离线事件，阈值状态机（normal/pending/firing）、持续时长、冷却抑制、退出宽限、重启 firing 基准重建；`notify.go` 三通道 `PersistentSink`（面板内/邮件/Webhook，失败隔离、Webhook 有限重试）。 |
+| `internal/mailtmpl` | 外发邮件 HTML 模板（验证码、告警）：table 布局 + 内联样式兼容主流邮件客户端，`html/template` 自动转义，零外部图片/样式依赖。 |
+| `internal/service` | 业务编排层：认证（`auth.go`）、节点作用域（`scope.go`）、节点/容器/镜像/网络/卷/用户管理、告警规则 CRUD 与事件查询、审计落库。 |
 | `internal/api` | Gin 路由、鉴权中间件、各资源 handler、SSE 流处理器与统一响应封装。 |
 | `web` | `embed.go` 用 `//go:embed all:static` 把前端打进二进制；`static/` 下为 html/css/js。 |
 
-数据库表（`AutoMigrate` 自动创建）：`nodes`、`audit_logs`、`roles`、`users`、`role_nodes`、`user_nodes`。
+数据库表（`AutoMigrate` 自动创建）：`nodes`、`audit_logs`、`roles`、`users`、`role_nodes`、`user_nodes`、`alert_rules`、`alert_events`。
 
 ---
 
@@ -81,6 +86,9 @@ go build -o dock-hive ./main.go
 | `DOCKHIVE_SMTP_USER` | 空 | SMTP 登录用户名。 |
 | `DOCKHIVE_SMTP_PASSWORD` | 空 | SMTP 登录密码。 |
 | `DOCKHIVE_SMTP_FROM` | 空 | 发件地址；与 Host 任一为空都视为未配置。 |
+| `DOCKHIVE_METRICS_HISTORY_WINDOW` | `60m` | 节点/容器指标环形缓冲保留窗口；非正或非法格式回退默认。仅内存态，重启清空（告警事件落库不受影响）。 |
+| `DOCKHIVE_ALERT_WEBHOOK_URL` | 空 | 告警 Webhook 通道全局接收地址（兜底）；规则可在表单内单独配置规则级地址并优先于本变量，两者都为空时该通道在事件上记录失败而非静默成功。 |
+| `DOCKHIVE_ALERT_EMAIL_TO` | 空 | 告警邮件收件人，逗号分隔；为空时回退发给启用中的 admin 角色邮箱（无可用收件人则记失败）。 |
 
 此外，`local` 模式在节点未配置 socket 路径时会读取标准 `DOCKER_HOST` 环境变量作为兜底（`dockclient/factory.go`）。
 
@@ -91,13 +99,14 @@ go build -o dock-hive ./main.go
 ### 注册与登录（`internal/service/auth.go`）
 
 - 注册需要邮箱验证码：`POST /api/auth/send-code` 发送 6 位数字验证码（`crypto/rand` 生成），验证码 10 分钟有效，同一邮箱 60 秒内只能重发一次。
+- **外发邮件 MIME 规范**（`internal/auth/email.go` + `internal/mailtmpl`）：头部严格 CRLF、头体单个空行分隔；中文主题走 RFC 2047 编码；正文 `quoted-printable` 编码（纯 ASCII 传输，中文不经中间链路损坏）；模板为 table 布局 + 全内联样式的响应式 HTML（品牌色头部、卡片、验证码大字块、告警级别配色），动态字段经 `html/template` 自动转义防注入。
 - 密码至少 8 位，使用 bcrypt（`DefaultCost`）哈希落库，数据库只存哈希。
 - **首位注册用户自动获得 `admin` 角色，其后注册用户默认 `operator`**。注册成功即创建会话并返回 token。
 - 登录对「账号不存在」与「密码错误」返回同一文案，避免账号枚举；被停用账号返回专用提示。
 - 会话是 32 字节随机 token，**仅存进程内存**（`ExpireMap`），TTL 由 `DOCKHIVE_SESSION_TTL` 控制；进程重启后所有会话失效，需重新登录。
 - 会话只存身份不存权限：权限在每个请求时按角色实时解析，调整角色权限对下一次请求立即生效。
 
-### 权限点（`internal/auth/permissions.go`，共 12 个）
+### 权限点（`internal/auth/permissions.go`，共 14 个）
 
 | 资源 | 查看 | 管理 |
 | --- | --- | --- |
@@ -107,13 +116,16 @@ go build -o dock-hive ./main.go
 | 网络 | `network:view` | `network:manage` |
 | 数据卷 | `volume:view` | `volume:manage` |
 | 审计 | `audit:view` | — |
+| 监控告警 | `monitor:view` | `monitor:manage` |
 | 用户与权限 | — | `user:manage` |
 
 ### 内置角色（`internal/store/seed.go`，幂等播种、不可删除）
 
-- `admin`（管理员）：持有全部 12 个权限点，绕过节点隔离可见全部节点。
-- `operator`（操作员）：除 `user:manage` 外的全部权限点。
-- `viewer`（只读用户）：仅 6 个查看权限（node/container/image/network/volume/audit 的 `:view`）。
+- `admin`（管理员）：持有全部 14 个权限点，绕过节点隔离可见全部节点，且只有 admin 能新建/修改 `node_id=0` 的全局告警规则。
+- `operator`（操作员）：除 `user:manage` 外的全部权限点（含监控查看与告警规则管理）。
+- `viewer`（只读用户）：7 个查看权限（node/container/image/network/volume/audit/monitor 的 `:view`），监控页只能看曲线与告警，规则开关与编辑入口不渲染，直接调写接口由后端返回 403。
+
+老库升级时 `BackfillBuiltInRolePermissions` 对内置角色做权限**并集补齐**（只增不删），自定义角色不动。
 
 内置角色的权限集合允许被管理员修改（仅禁止删除角色）；也可新建自定义角色。`IsValidPermission` 会在写入前校验权限点，防止脏值。
 
@@ -181,15 +193,33 @@ go build -o dock-hive ./main.go
 
 ### 操作审计（`internal/model/audit.go`、`internal/api/audit_handler.go`）
 
-- 资源类型：`node/container/image/network/volume/user/role`；记录 Actor（操作人邮箱，无会话的后台动作记 `system`）。
-- 支持按操作人（`?actor=`）、资源类型、节点、结果等过滤；所有变更动作的成功与失败路径都写审计，只读操作不记录。
+- 资源类型：`node/container/image/network/volume/user/role/alert`；记录 Actor（操作人邮箱，无会话的后台动作记 `system`）。
+- 支持按操作人（`?actor=`）、资源类型、节点、结果等过滤；所有变更动作的成功与失败路径都写审计，只读操作不记录。告警规则的创建/更新/删除/启停写 `alert` 资源审计；告警事件本身由引擎产生，不记审计。
+
+### 监控指标与历史（`internal/metrics`、`internal/sampler`）
+
+- 采样器按 `DOCKHIVE_SAMPLE_INTERVAL`（默认 5s）采集在线节点指标，经 SSE `node_stats`/`container_stats` 广播。单轮采样内三条支路**并发执行、失败互不阻断**：容器批次 stats、Docker `DiskUsage`、SSH 主机指标；此前串行结构下容器众多的慢节点会让 StatsBatch 吃满 `DOCKHIVE_STATS_TIMEOUT` 预算，排在后面的 DiskUsage 拿到已死 ctx 静默失败，磁盘占用恒显示 0 B。
+- **两套资源口径并存**：① Docker 口径——CPU/内存是「全部运行容器占用之和」（Docker v28 的 Info 已无主机空闲内存字段），磁盘是镜像层+卷+构建缓存的 Docker 数据占用；② 主机口径（`NodeStats.host`，仅 SSH 节点）——经主机命令通道采集的整机 CPU（`/proc/stat` 双采样增量）、真实内存（MemTotal-MemAvailable）、根分区已用/总量（`df`）。前端卡片与曲线在 `host` 存在时优先主机口径并标注「宿主机整机」，Docker 数据占用降为副文本；`host=null`（local/tcp/tls 节点或命令失败）时完全回退 Docker 口径，不伪造零值。
+- 历史引擎按节点持有节点序列与每容器序列的有界环形缓冲，容量 = `历史窗口 / 采样间隔`（夹在 `[10,10000]`），容器/节点消失时 prune 对应序列；`GET /nodes/:id/metrics/history` 返回快照（空数组/空 map 而非 null），挂 `monitor:view` 并经节点 scope 校验。
+- 容器迷你曲线卡片展示**容器名称而非裸 ID**：`StatsBatch` 复用同一次 `ContainerList` 结果（零额外请求），由纯函数 `dockclient.AttachContainerMeta` 把名称与 12 位短 ID 回填进每帧 `ContainerStats`；前端按名称排序、名称省略号截断并以 `title` 悬浮全名，名称缺失时回退短 ID。卡片头部为名称/指标两行纵向布局，避免长名称把 CPU/内存 指标挤折行。
+- 不可得口径：主机内存总量取不到时 `mem_total=0`、内存百分比按 0 处理并在前端显示「主机内存总量不可得」；前端不伪造零值，无采样显示「-」。
+- **告警评估与监控卡片同口径（所见即所告警）**：引擎 `nodeMetricValue` 在 `Host` 存在时取主机口径（`node.cpu`/`node.mem` 为整机百分比、`node.disk` 为根分区已用字节），`Host=nil` 时回退 Docker 容器聚合/Docker 数据占用口径；两套口径的选择与前端卡片完全一致，避免「卡片显示主机 CPU 90% 但引擎按容器聚合值评估、永不告警」的断层。`node.disk` 规则选项统一命名为「节点磁盘占用（字节）」，非 SSH 节点实际仍为唯一可得的 Docker 数据占用口径。
+
+### 告警引擎与通知（`internal/alert`、`internal/service/alert_rule.go`）
+
+- **规则模型**：7 类指标分节点级（`node.offline`/`node.cpu`/`node.mem`/`node.disk`）与容器级（`container.cpu`/`container.mem`/`container.exited`）；阈值类指标配比较符（`>`/`>=`/`<`/`<=`）与阈值，状态类（离线/异常退出）不需要比较符；规则含持续时长、冷却时间、严重级别（info/warning/critical）、通道集合、可选规则级 `webhook_url`（勾选 webhook 通道时表单展开，留空回退全局环境变量；非空时后端校验必须是带主机名的 http/https 绝对地址、长度 ≤512）与启用开关，`node_id=0` 为全局规则（仅 admin）。
+- **评估状态机**：引擎单 goroutine 订阅事件总线，启用规则集 10s TTL 缓存避免高频查库；指标连续越限达到持续时长才由 pending 转 firing，firing 期重复越限去重，恢复正常即 resolved，冷却窗口内边界抖动被抑制；容器退出有 2 轮缺失宽限，防止采样抖动误报。
+- **重启基准重建**：进程启动时从库内未 resolve 的 firing 事件还原状态，重启后只补发后续 resolve，不重复 fire 通知。
+- **三通道通知**：`in_panel`（落库 + SSE `alert` 事件，默认始终可达）、`email`（复用 SMTP 邮件器，收件人取 `DOCKHIVE_ALERT_EMAIL_TO`，为空回退启用中 admin）、`webhook`（POST JSON，5s 超时、最多 3 次指数退避重试；目标地址优先取规则级 `webhook_url`，空白回退全局 `DOCKHIVE_ALERT_WEBHOOK_URL`，两者皆空记通道失败）；通道之间失败隔离，成功/失败通道分别写入事件，通知 panic 有 recover 兜底，不会击穿引擎 goroutine。规则级地址只在进程内随事件瞬态传递（`gorm:"-"`），不写入 `alert_events`。
+- **事件查询**：`GET /alerts` 分页（默认 20、上限 200）支持 `status`/`severity` 过滤，非 admin 强制 `node_id IN scope`，空 scope 返回空页。
+- **非目标**：当前不做人工 ack/认领、告警静默期计划与通知模板定制；告警规则删除后历史事件保留（规则名是快照），只是不再评估。
 
 ---
 
 ## 八、实时机制（SSE）
 
 - 统一事件总线端点 `GET /api/events`，前端 EventSource 经 `?access_token=` 携带会话订阅。
-- 事件类型（`internal/event/broker.go`）：`node_status`、`notify`、`audit`、`node_stats`、`container_stats`。
+- 事件类型（`internal/event/broker.go`）：`node_status`、`notify`、`audit`、`node_stats`、`container_stats`、`alert`（告警 fire/resolve，载荷实现 `NodeScoped`，非 admin 同样按节点 scope 过滤）。
 - 每 30s（`DOCKHIVE_SSE_KEEPALIVE` 可调，`0s` 禁用）下发一帧 SSE 注释 `: keepalive`，浏览器自动忽略，仅用于防止代理掐断空闲连接。
 - 后台采样器（`sampler`）按 `DOCKHIVE_SAMPLE_INTERVAL` 定时采样并广播指标，前端正常连接时零周期请求；断线重连成功后做一次全量拉取补齐，**不降级为定时轮询**。
 - 优雅退出：`http.Server` 通过 `BaseContext` 绑定根 context，收到退出信号后 SSE、日志 follow 等长连接的 request ctx 立即取消，`Shutdown` 不必干等超时；再用 WaitGroup 等心跳/采样循环退出，最后关闭存储与客户端。
@@ -203,10 +233,11 @@ go build -o dock-hive ./main.go
 | `api.js` | 统一 fetch 封装，自动注入 Bearer token；401 时清 token 并触发登录守卫；`eventSourceURL` 自动拼接 `access_token`。 |
 | `auth.js` | 会话状态、`currentUser`/`permissions`，`hasPermission()` 是前端权限判断的唯一入口。 |
 | `sse.js` | EventSource 订阅与断线重连（仅重连成功触发一次性全量补偿）。 |
-| `store.js` | 前端状态、节点列表、SSE 数据接线。 |
+| `store.js` | 前端状态、节点列表、SSE 数据接线（含告警事件分发与铃铛未读计数）。 |
+| `chart.js` | 零依赖内联 SVG 折线/面积图：自适应 viewBox、阈值虚线、null 点断线不伪造零值。 |
 | `ui.js` | `openModal`/`confirmDialog`/`toast`、`escapeHTML`、时间与字节格式化。 |
-| `app.js` | hash 路由表，每条路由带 `perm` 字段，`visibleRoutes` 按权限过滤导航与手敲 URL。 |
-| `views/` | `login`、`nodes`、`containers`、`container-form`、`images`、`networks`、`volumes`、`audit`、`users` 各页面。 |
+| `app.js` | hash 路由表，每条路由带 `perm` 字段，`visibleRoutes` 按权限过滤导航与手敲 URL；顶栏铃铛按 `monitor:view` gating。 |
+| `views/` | `login`、`nodes`、`containers`、`container-form`、`images`、`networks`、`volumes`、`audit`、`users` 各页面；`monitor`（实时监控/告警中心/告警规则三 Tab）、`alerts`（告警事件列表与规则管理表单）。 |
 
 约定：视图模块导出 `{ async render(el){ ...; return cleanupFn } }`；所有用户数据经 `textContent`/`escapeHTML` 渲染，不用未转义的 `innerHTML` 拼接，杜绝 XSS；禁用原生 `alert`。
 
@@ -222,6 +253,8 @@ go build -o dock-hive ./main.go
 - 网络：`/nodes/:id/networks` GET/POST/DELETE + `inspect`/`connect`/`disconnect`。
 - 数据卷：`/nodes/:id/volumes` GET/POST/DELETE + `inspect`。
 - 镜像：`/nodes/:id/images` GET/DELETE + `inspect`/`pull`/`prune`。
+- 监控（`monitor:view`）：`GET /nodes/:id/metrics/history`（环形缓冲快照）。
+- 告警：`GET /alerts`（事件分页，`?page&page_size&status&severity`，`monitor:view`）；`/alerts/rules` GET（`monitor:view`）/POST（`monitor:manage`），`/alerts/rules/:id` PUT/DELETE 与 POST `/alerts/rules/:id/toggle`（均 `monitor:manage`）。
 - 审计：`GET /audit`。
 
 静态段（如 `networks/inspect`、`volumes/inspect`、`containers/create`）与 `:id`/`:cid` 参数段平级共存，Gin 静态优先，不会产生路由冲突。
@@ -232,13 +265,14 @@ go build -o dock-hive ./main.go
 
 1. **节点凭证明文存储**：SSH 密码/私钥、TLS 私钥等以明文 PEM 存入 SQLite，仅适用自用信任环境；待接入主密钥加密落盘（见 `model/node.go` TODO）。
 2. **SSH 主机密钥**：目前仅支持「跳过校验」，未支持 known_hosts 指纹录入；未显式放开时默认拒绝连接而非静默降级。
-3. **内存态重启失效**：登录会话与注册验证码只存进程内存，进程重启后全部失效需重新登录/重发验证码。
-4. **磁盘指标口径**：Docker API 无法获取主机磁盘总量，磁盘卡片是 Docker 数据占用口径，并非整盘容量。
-5. **compose 环境变量滞后**：`docker-compose.yml` 未转发 SMTP、SSE、Session、心跳阈值等新增变量，容器内使用注册/调参需自行补齐。
+3. **内存态重启失效**：登录会话、注册验证码与指标环形缓冲只存进程内存，进程重启后会话需重新登录、监控曲线历史清空（告警规则与告警事件已落 SQLite，不受影响；引擎靠库内未 resolve 的 firing 事件重建评估基准）。
+4. **磁盘指标口径**：Docker API 无法获取主机磁盘总量，local/tcp/tls 节点的磁盘卡片仍是 Docker 数据占用口径（镜像层+卷+缓存），并非整盘容量；SSH 节点已通过 `df` 额外提供宿主机根分区真实已用/总量，展示在主卡片，Docker 数据占用保留为副文本。
+5. **compose 环境变量滞后**：`docker-compose.yml` 未转发 SMTP、SSE、Session、心跳阈值、监控历史窗口与告警通道等新增变量，容器内使用注册/调参/告警外发需自行补齐。
 6. **明文 TCP（2375）风险**：无加密无认证，仅限可信内网；跨不可信网络优先用 SSH 隧道或 TLS 2376。
 7. **隔离粒度**：当前为节点级隔离，无容器/镜像等对象级 ACL；多用户并发操作同一节点内资源不做进一步权限切分（自用面板的有意取舍）。
 8. **访问日志**：`requestLogger` 目前是空实现，结构化 logger 待替换。
-9. **验证边界**：开发机无 Docker 运行时，针对真实 daemon 的操作（TTY 日志、网络/卷创建删除、容器生命周期等）无法本地端到端验证，仅能保证编译、单元测试、前端语法与字段契约。
+9. **告警能力边界**：邮件/Webhook 是尽力而为的通知（失败只记录在事件上、不重试引擎评估），无人工 ack/认领、静默期计划与通知模板定制；单进程内存评估态不支持多实例水平扩展，告警引擎多副本部署会重复通知（当前单二进制部署的有意约束）。
+10. **验证边界**：开发机无 Docker 运行时，针对真实 daemon 的操作（TTY 日志、网络/卷创建删除、容器生命周期、真实采样曲线与告警触发链路等）无法本地端到端验证，仅能保证编译、单元测试（纯函数/假实现/httptest）、前端语法与字段契约。
 
 ---
 
@@ -259,4 +293,4 @@ go test -count=1 ./...
 for f in web/static/js/*.js web/static/js/views/*.js; do node --check "$f"; done
 ```
 
-测试覆盖重点：鉴权中间件（匿名/伪造 token 401、缺权限 403、SSE query token、越权 403）、节点作用域三层并集、用户/角色管理与自操作保护、审计 Actor 与 scope 过滤、网络/卷删除前置校验纯函数、卷容量 `-1 → null` 映射、路由静态段与权限守卫。
+测试覆盖重点：鉴权中间件（匿名/伪造 token 401、缺权限 403、SSE query token、越权 403）、节点作用域三层并集、用户/角色管理与自操作保护、审计 Actor 与 scope 过滤、网络/卷删除前置校验纯函数、卷容量 `-1 → null` 映射、路由静态段与权限守卫、指标环形缓冲淘汰/容量兜底/快照隔离、告警规则十五分支校验与 scope 越权、告警状态机（持续达标/去重/冷却/退出宽限/重启基准重建）、三通道通知失败隔离与 Webhook 重试（fakeMailer + httptest）、告警事件 scope 过滤分页。

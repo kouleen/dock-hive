@@ -17,6 +17,7 @@ const (
 	ResourceVolume    = "volume"
 	ResourceUser      = "user"
 	ResourceRole      = "role"
+	ResourceAlert     = "alert"
 )
 
 // AuditLog 记录所有变更类操作（节点/容器/镜像/网络/卷/用户/角色），只读查询不记录。

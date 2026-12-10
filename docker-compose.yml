@@ -1,7 +1,7 @@
 services:
   dock-hive:
     image: ghcr.io/kouleen/dock-hive:latest
-    container_name: docker-hive
+    container_name: dock-hive
     ports:
       - "8585:8080"
     volumes:
@@ -14,6 +14,12 @@ services:
       - DOCKHIVE_NODE_DIAL_TIMEOUT=${DOCKHIVE_NODE_DIAL_TIMEOUT}
       - DOCKHIVE_STATS_SAMPLE_INTERVAL=${DOCKHIVE_STATS_SAMPLE_INTERVAL}
       - DOCKHIVE_STATS_TIMEOUT=${DOCKHIVE_STATS_TIMEOUT}
+      - DOCKHIVE_SMTP_HOST=${DOCKHIVE_SMTP_HOST}
+      - DOCKHIVE_SMTP_PORT=${DOCKHIVE_SMTP_PORT}
+      - DOCKHIVE_SMTP_USER=${DOCKHIVE_SMTP_USER}
+      - DOCKHIVE_SMTP_PASSWORD=${DOCKHIVE_SMTP_PASSWORD}
+      - DOCKHIVE_SMTP_FROM=${DOCKHIVE_SMTP_FROM}
+      - DOCKHIVE_ALERT_WEBHOOK_URL=${DOCKHIVE_ALERT_WEBHOOK_URL}
     networks:
       - docker-internal
 

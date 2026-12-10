@@ -9,6 +9,7 @@ import (
 	"github.com/kouleen/dock-hive/internal/config"
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/event"
+	"github.com/kouleen/dock-hive/internal/metrics"
 	"github.com/kouleen/dock-hive/internal/model"
 	"github.com/kouleen/dock-hive/internal/service"
 	"github.com/kouleen/dock-hive/internal/store"
@@ -134,5 +135,61 @@ func TestPruneCacheWhenNodeGoesOffline(t *testing.T) {
 	smp.sampleAll(ctx)
 	if ns, cs, at := smp.Snapshot(n.ID); ns != nil || cs != nil || !at.IsZero() {
 		t.Fatalf("节点离线后缓存应被清理, got node=%v containers=%v at=%v", ns, cs, at)
+	}
+}
+
+func TestSamplerRecordsAndPrunesHistory(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "sampler-history.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	n := model.Node{Name: "hist-node", Mode: model.NodeModeLocal, Status: model.StatusOnline}
+	if err := st.DB.Create(&n).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	smp := newTestSampler(t, st, event.New(), &fakeNodeSampler{})
+	smp.SetHistoryEngine(metrics.New(metrics.CapacityFor(time.Minute, time.Second)))
+	ctx := context.Background()
+	smp.sampleAll(ctx)
+
+	hist := smp.MetricsHistory(n.ID)
+	if len(hist.NodeStats) != 1 || hist.NodeStats[0].CPUPercent != 10 {
+		t.Fatalf("节点历史应记录 1 个点，实际 %+v", hist.NodeStats)
+	}
+	cs := hist.ContainerStats["abc"]
+	if len(cs) != 1 || cs[0].MemUsage != 1024 {
+		t.Fatalf("容器 abc 历史应记录 1 个点，实际 %+v", cs)
+	}
+
+	// 节点离线后下一轮 prune：节点序列与容器序列都应被清空，内存不随节点增删泄漏。
+	if err := st.DB.Model(&model.Node{}).Where("id = ?", n.ID).
+		Update("status", model.StatusOffline).Error; err != nil {
+		t.Fatal(err)
+	}
+	smp.sampleAll(ctx)
+	hist = smp.MetricsHistory(n.ID)
+	if len(hist.NodeStats) != 0 || len(hist.ContainerStats) != 0 {
+		t.Fatalf("节点离线后历史应被 prune，实际 node=%d containers=%d",
+			len(hist.NodeStats), len(hist.ContainerStats))
+	}
+}
+
+func TestSamplerMetricsHistoryWithoutEngine(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "sampler-no-engine.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	smp := newTestSampler(t, st, event.New(), &fakeNodeSampler{})
+	hist := smp.MetricsHistory(1)
+	if hist.NodeStats == nil || len(hist.NodeStats) != 0 {
+		t.Fatalf("未注入引擎时节点序列应为非 nil 空切片，实际 %#v", hist.NodeStats)
+	}
+	if hist.ContainerStats == nil || len(hist.ContainerStats) != 0 {
+		t.Fatalf("未注入引擎时容器序列应为空 map，实际 %#v", hist.ContainerStats)
 	}
 }

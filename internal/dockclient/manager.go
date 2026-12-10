@@ -70,6 +70,12 @@ func (m *Manager) SSHClient(ctx context.Context, n *model.Node) (*ssh.Client, er
 
 // RunCommand 在 SSH 节点上执行命令并返回标准输出；用于采集 df/ip 等主机信息。
 func (m *Manager) RunCommand(ctx context.Context, n *model.Node, cmd string) (string, error) {
+	return m.RunCommandContext(ctx, n, cmd)
+}
+
+// RunCommandContext 执行主机命令并尊重 ctx：ctx 取消/超时后主动关闭 SSH session，
+// 让阻塞中的 Run 立即返回，避免高频采样在慢节点上每轮泄漏一个 goroutine。
+func (m *Manager) RunCommandContext(ctx context.Context, n *model.Node, cmd string) (string, error) {
 	sshClient, err := m.SSHClient(ctx, n)
 	if err != nil {
 		return "", err
@@ -79,11 +85,27 @@ func (m *Manager) RunCommand(ctx context.Context, n *model.Node, cmd string) (st
 		return "", fmt.Errorf("创建 SSH 会话失败: %w", err)
 	}
 	defer session.Close()
+
+	// session.Run 本身不接受 ctx，另起看门狗在 ctx 结束时关闭 session；
+	// done 关闭后看门狗立即退出，正常路径不留驻留 goroutine。
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = session.Close()
+		case <-done:
+		}
+	}()
+
 	var stdout, stderr bytes.Buffer
 	session.Stdout = &stdout
 	session.Stderr = &stderr
 	runErr := session.Run(cmd)
 	if runErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return stdout.String(), fmt.Errorf("命令 %q 被上下文终止: %w", cmd, ctxErr)
+		}
 		return stdout.String(), fmt.Errorf("命令 %q 执行失败: %v %s", cmd, runErr, stderr.String())
 	}
 	return stdout.String(), nil

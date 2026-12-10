@@ -118,3 +118,45 @@ func TestSSEKeepAlive(t *testing.T) {
 		}
 	}
 }
+
+func TestMetricsHistoryWindow(t *testing.T) {
+	// 默认 60m。
+	t.Setenv("DOCKHIVE_METRICS_HISTORY_WINDOW", "")
+	if got := Load().MetricsHistoryWindow; got != 60*time.Minute {
+		t.Fatalf("默认指标历史窗口 = %v, want 60m", got)
+	}
+
+	// 自定义窗口生效。
+	t.Setenv("DOCKHIVE_METRICS_HISTORY_WINDOW", "30m")
+	if got := Load().MetricsHistoryWindow; got != 30*time.Minute {
+		t.Fatalf("环境变量覆盖历史窗口 = %v, want 30m", got)
+	}
+
+	// 0/负值/非法时长会换算出零或负容量，必须回退默认 60m。
+	for _, bad := range []string{"0s", "-10m", "nope"} {
+		t.Setenv("DOCKHIVE_METRICS_HISTORY_WINDOW", bad)
+		if got := Load().MetricsHistoryWindow; got != 60*time.Minute {
+			t.Fatalf("非法历史窗口 %q 应回退 60m, got %v", bad, got)
+		}
+	}
+}
+
+func TestAlertChannelConfig(t *testing.T) {
+	// 默认两个告警通道配置均为空，表示未配置时安全跳过。
+	t.Setenv("DOCKHIVE_ALERT_WEBHOOK_URL", "")
+	t.Setenv("DOCKHIVE_ALERT_EMAIL_TO", "")
+	cfg := Load()
+	if cfg.AlertWebhookURL != "" || cfg.AlertEmailTo != "" {
+		t.Fatalf("告警通道默认应为空, got webhook=%q email=%q", cfg.AlertWebhookURL, cfg.AlertEmailTo)
+	}
+
+	t.Setenv("DOCKHIVE_ALERT_WEBHOOK_URL", "https://example.com/hook")
+	t.Setenv("DOCKHIVE_ALERT_EMAIL_TO", "a@x.com,b@x.com")
+	cfg = Load()
+	if cfg.AlertWebhookURL != "https://example.com/hook" {
+		t.Fatalf("Webhook 地址覆盖未生效: %q", cfg.AlertWebhookURL)
+	}
+	if cfg.AlertEmailTo != "a@x.com,b@x.com" {
+		t.Fatalf("告警收件人覆盖未生效: %q", cfg.AlertEmailTo)
+	}
+}

@@ -30,6 +30,10 @@ const (
 	// 操作审计只读。
 	PermAuditView Permission = "audit:view"
 
+	// 监控图表与告警。
+	PermMonitorView   Permission = "monitor:view"
+	PermMonitorManage Permission = "monitor:manage"
+
 	// 用户、角色与节点授权管理（仅管理员）。
 	PermUserManage Permission = "user:manage"
 )
@@ -50,6 +54,7 @@ func AllPermissions() []Permission {
 		PermNetworkView, PermNetworkManage,
 		PermVolumeView, PermVolumeManage,
 		PermAuditView,
+		PermMonitorView, PermMonitorManage,
 		PermUserManage,
 	}
 }
@@ -63,6 +68,7 @@ func PermissionCatalog() []PermissionGroup {
 		{Resource: "network", Label: "网络", Permissions: []Permission{PermNetworkView, PermNetworkManage}},
 		{Resource: "volume", Label: "数据卷", Permissions: []Permission{PermVolumeView, PermVolumeManage}},
 		{Resource: "audit", Label: "审计", Permissions: []Permission{PermAuditView}},
+		{Resource: "monitor", Label: "监控告警", Permissions: []Permission{PermMonitorView, PermMonitorManage}},
 		{Resource: "user", Label: "用户与权限", Permissions: []Permission{PermUserManage}},
 	}
 }
@@ -81,6 +87,8 @@ func PermissionLabels() map[Permission]string {
 		PermVolumeView:      "查看数据卷",
 		PermVolumeManage:    "管理数据卷",
 		PermAuditView:       "查看审计",
+		PermMonitorView:     "查看监控告警",
+		PermMonitorManage:   "管理告警规则",
 		PermUserManage:      "用户与权限管理",
 	}
 }

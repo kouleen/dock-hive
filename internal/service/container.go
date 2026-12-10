@@ -86,6 +86,8 @@ func (s *Service) StatsBatch(ctx context.Context, n *model.Node) (map[string]*do
 		}(c.ID)
 	}
 	wg.Wait()
+	// ContainerList 已包含名称，零额外请求回填可读名与短 ID，供监控卡片直接展示。
+	dockclient.AttachContainerMeta(result, list)
 	return result, nil
 }
 

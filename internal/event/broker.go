@@ -19,6 +19,8 @@ const (
 	TypeNodeStats = "node_stats"
 	// TypeContainerStats 后台采样器推送的单节点全部运行容器资源指标。
 	TypeContainerStats = "container_stats"
+	// TypeAlert 告警引擎产生的 fire/resolve 事件，载荷为 model.AlertEvent（实现 NodeScoped）。
+	TypeAlert = "alert"
 )
 
 // Event 推送给浏览器的一条 SSE 消息。

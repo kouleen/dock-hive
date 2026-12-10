@@ -4,11 +4,12 @@ import { connectSSE } from './sse.js';
 import { toast, escapeHTML } from './ui.js';
 import {
   state, refreshNodes, setCurrentNode, emitNodeStatus, emitAudit,
-  emitNodeStats, emitContainerStats,
+  emitNodeStats, emitContainerStats, emitAlert, resetUnreadAlerts,
 } from './store.js';
 import { fetchMe, hasPermission, currentUser, logout, resetSession } from './auth.js';
 import { renderLogin } from './views/login.js';
 import { nodesView } from './views/nodes.js';
+import { monitorView } from './views/monitor.js';
 import { containersView } from './views/containers.js';
 import { imagesView } from './views/images.js';
 import { auditView } from './views/audit.js';
@@ -19,6 +20,7 @@ import { volumesView } from './views/volumes.js';
 // perm 为路由所需权限点，与后端 requirePermission 使用同一字符串契约。
 const routes = [
   { path: '/nodes', title: '节点管理', view: nodesView, perm: 'node:view' },
+  { path: '/monitor', title: '监控告警', view: monitorView, perm: 'monitor:view' },
   { path: '/containers', title: '容器管理', view: containersView, perm: 'container:view' },
   { path: '/images', title: '镜像管理', view: imagesView, perm: 'image:view' },
   { path: '/networks', title: '网络管理', view: networksView, perm: 'network:view' },
@@ -27,7 +29,7 @@ const routes = [
   { path: '/users', title: '用户与权限', view: usersView, perm: 'user:manage' },
 ];
 
-const navIcons = { '/nodes': '🖥', '/containers': '📦', '/images': '💿', '/networks': '🌐', '/volumes': '🗄', '/audit': '🧾', '/users': '👥' };
+const navIcons = { '/nodes': '🖥', '/monitor': '📈', '/containers': '📦', '/images': '💿', '/networks': '🌐', '/volumes': '🗄', '/audit': '🧾', '/users': '👥' };
 let activeCleanup = null;
 let loginCleanup = null;
 let sseConn = null;
@@ -94,6 +96,10 @@ async function mountView() {
   }
   if (location.hash !== '#' + route.path) location.hash = route.path;
   document.getElementById('pageTitle').textContent = route.title;
+  if (route.path === '/monitor') {
+    resetUnreadAlerts();
+    updateBell();
+  }
   renderNav();
   const el = document.getElementById('content');
   el.innerHTML = '<div class="loading">加载中…</div>';
@@ -121,6 +127,10 @@ function bindShell() {
     mountView();
   };
   document.getElementById('logoutBtn').onclick = handleLogout;
+  document.getElementById('alertBell').onclick = () => {
+    location.hash = '#/monitor';
+    closeSidebar();
+  };
   window.addEventListener('hashchange', mountView);
 }
 
@@ -156,8 +166,33 @@ function bindSSE() {
     },
     nodeStats: (payload) => emitNodeStats(payload),
     containerStats: (payload) => emitContainerStats(payload),
+    alert: (ev) => {
+      emitAlert(ev);
+      updateBell();
+      const firing = ev?.status === 'firing';
+      toast(
+        `${firing ? '🚨 告警触发' : '✅ 告警恢复'} · ${ev.rule_name || ev.metric || ''}`,
+        firing ? 'error' : 'success',
+        4200,
+      );
+    },
     notify: (msg) => toast(msg.message || '通知', msg.level || 'info'),
   });
+}
+
+// updateBell 按监控权限与未读数刷新铃铛：无 monitor:view 的账号完全隐藏入口。
+function updateBell() {
+  const bell = document.getElementById('alertBell');
+  const badge = document.getElementById('alertBellBadge');
+  if (!bell || !badge) return;
+  if (!hasPermission('monitor:view')) {
+    bell.hidden = true;
+    return;
+  }
+  bell.hidden = false;
+  const count = state.unreadAlerts;
+  badge.hidden = count <= 0;
+  badge.textContent = count > 99 ? '99+' : String(count);
 }
 
 function teardownShell() {
@@ -195,6 +230,7 @@ async function enterShell() {
   document.body.classList.remove('auth-screen');
   renderUserBlock();
   renderNav();
+  updateBell();
   bindSSE();
   try {
     await refreshNodes();

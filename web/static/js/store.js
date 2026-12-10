@@ -4,12 +4,15 @@ import { api } from './api.js';
 export const state = {
   nodes: [],
   currentNodeId: Number(localStorage.getItem('dockhive.nodeId')) || null,
+  // 未读 firing 告警数：仅 fire 计数、resolve 不计数，进入监控页或点铃铛清零。
+  unreadAlerts: 0,
 };
 
 const nodeStatusListeners = [];
 const auditListeners = [];
 const nodeStatsListeners = [];
 const containerStatsListeners = [];
+const alertListeners = [];
 
 export function onNodeStatus(fn) {
   nodeStatusListeners.push(fn);
@@ -62,6 +65,25 @@ export function emitNodeStats(payload) {
 
 export function emitContainerStats(payload) {
   containerStatsListeners.forEach((fn) => fn(payload));
+}
+
+// onAlert 订阅告警 fire/resolve 事件，载荷为后端 AlertEvent 视图。
+export function onAlert(fn) {
+  alertListeners.push(fn);
+  return () => {
+    const i = alertListeners.indexOf(fn);
+    if (i >= 0) alertListeners.splice(i, 1);
+  };
+}
+
+// emitAlert 分发告警：firing 累加未读，resolved 不打扰计数但仍通知订阅者刷新列表。
+export function emitAlert(ev) {
+  if (ev && ev.status === 'firing') state.unreadAlerts += 1;
+  alertListeners.forEach((fn) => fn(ev));
+}
+
+export function resetUnreadAlerts() {
+  state.unreadAlerts = 0;
 }
 
 export async function refreshNodes() {

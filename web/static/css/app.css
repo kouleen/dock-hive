@@ -24,6 +24,9 @@
 
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }
+/* 兜底 hidden 属性：label.field 等作者规则的 display 优先级高于 UA 默认的 [hidden]，
+   不加这条会导致带 class 的元素设置 hidden 后仍然显示。 */
+[hidden] { display: none !important; }
 body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
@@ -537,4 +540,156 @@ body.auth-screen .content { padding: 0; }
 
 @media (max-width: 860px) {
   .perm-groups { grid-template-columns: 1fr; }
+}
+
+/* ========== 监控图表 ========== */
+.monitor-wrap { display: flex; flex-direction: column; gap: 16px; }
+
+.stat-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 14px;
+}
+.stat-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px 18px;
+  box-shadow: var(--shadow);
+}
+.stat-label { font-size: 12.5px; color: var(--muted); margin-bottom: 8px; }
+.stat-value { font-size: 24px; font-weight: 700; color: var(--text); line-height: 1.2; }
+.stat-sub { font-size: 12px; color: var(--muted); margin-top: 6px; }
+
+.chart-card .chart-title {
+  font-size: 13.5px; font-weight: 600; color: var(--text-2);
+  margin-bottom: 10px;
+}
+.chart-box { width: 100%; min-height: 220px; }
+.chart-empty {
+  height: 220px; display: flex; align-items: center; justify-content: center;
+  color: var(--muted); font-size: 13px;
+}
+.line-chart { width: 100%; height: auto; display: block; }
+.chart-grid { stroke: var(--border); stroke-width: 1; }
+.chart-axis-label { fill: var(--muted); font-size: 10px; }
+.chart-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart-area { fill-opacity: .12; }
+.chart-threshold {
+  stroke: var(--red); stroke-width: 1.4; stroke-dasharray: 5 4; fill: none;
+}
+.chart-legend-label { fill: var(--text-2); font-size: 11px; }
+
+.container-chart-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 16px;
+}
+.container-chart-card {
+  display: flex; flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  background: var(--card);
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.container-chart-card:hover {
+  border-color: var(--primary);
+  box-shadow: var(--shadow);
+}
+.container-chart-head {
+  /* 纵向两行：名称独占一行省略号，指标 chip 独占一行，
+     所有卡片头部高度一致，下方图表自然对齐。 */
+  display: flex; flex-direction: column; align-items: stretch;
+  gap: 6px; margin-bottom: 10px;
+}
+.container-chart-name {
+  font-size: 14px; font-weight: 600; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.container-chart-meta {
+  display: flex; align-items: center; gap: 14px;
+  font-size: 12px; white-space: nowrap;
+}
+.metric-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  color: var(--muted); font-size: 12px;
+}
+.metric-chip-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  flex: 0 0 auto;
+}
+/* 固定高度而非 min-height：同一行卡片图表区严格等高，坐标轴横向对齐。 */
+.mini-chart { width: 100%; height: 120px; }
+/* 通用空态固定 220px 适配大图，迷你卡片内收敛为填满 120px 容器，避免撑破等高布局。 */
+.mini-chart .chart-empty { height: 100%; font-size: 12px; }
+
+@media (max-width: 860px) {
+  .stat-cards { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .stat-card { padding: 12px 14px; }
+  .stat-value { font-size: 20px; }
+  .container-chart-grid { grid-template-columns: 1fr; }
+  .chart-box { min-height: 180px; }
+}
+
+/* ===== 监控页 Tab、告警铃铛与告警中心 ===== */
+.tab-bar {
+  display: flex; gap: 6px; margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.tab-item {
+  appearance: none; border: none; background: transparent;
+  padding: 10px 16px; font-size: 14px; color: var(--muted);
+  cursor: pointer; border-bottom: 2px solid transparent;
+  margin-bottom: -1px; transition: color .15s, border-color .15s;
+}
+.tab-item:hover { color: var(--text); }
+.tab-item.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+
+.alert-bell { position: relative; font-size: 17px; line-height: 1; }
+.bell-badge {
+  position: absolute; top: -5px; right: -7px;
+  min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: 8px; background: var(--red); color: #fff;
+  font-size: 10px; font-weight: 600; line-height: 16px; text-align: center;
+}
+
+.filter-bar { display: flex; gap: 8px; flex-wrap: wrap; }
+.input-sm {
+  height: 32px; padding: 0 10px; font-size: 13px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--card); color: var(--text);
+}
+.nowrap { white-space: nowrap; }
+
+.pager {
+  display: flex; align-items: center; gap: 10px;
+  justify-content: flex-end; padding: 12px 4px 4px;
+}
+.pager-info { font-size: 12px; margin-right: auto; }
+
+.channel-chips { display: flex; gap: 5px; flex-wrap: wrap; }
+.channel-chip {
+  display: inline-block; padding: 2px 8px; border-radius: 10px;
+  font-size: 11px; background: var(--gray-weak); color: var(--text-2);
+  white-space: nowrap;
+}
+.channel-chip.failed { background: var(--red-weak); color: var(--red); }
+
+.form-grid-2 {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px;
+}
+.check-row { display: flex; gap: 16px; flex-wrap: wrap; }
+.check-item {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 13px; color: var(--text-2); cursor: pointer;
+}
+.check-item input { width: auto; }
+
+@media (max-width: 860px) {
+  .tab-bar { overflow-x: auto; }
+  .tab-item { padding: 9px 12px; white-space: nowrap; }
+  .form-grid-2 { grid-template-columns: 1fr; }
+  .filter-bar { width: 100%; }
+  .filter-bar .input-sm { flex: 1; }
 }

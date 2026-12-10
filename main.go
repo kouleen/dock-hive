@@ -13,10 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kouleen/dock-hive/internal/alert"
 	"github.com/kouleen/dock-hive/internal/api"
+	"github.com/kouleen/dock-hive/internal/auth"
 	"github.com/kouleen/dock-hive/internal/config"
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/event"
+	"github.com/kouleen/dock-hive/internal/metrics"
 	"github.com/kouleen/dock-hive/internal/monitor"
 	"github.com/kouleen/dock-hive/internal/sampler"
 	"github.com/kouleen/dock-hive/internal/service"
@@ -37,6 +40,10 @@ func main() {
 	defer mgr.Close()
 	svc := service.New(cfg, st, mgr, broker)
 
+	// 同一 Mailer 实例同时服务注册验证码与告警邮件通道，SMTP 未配置时各调用方自行降级。
+	mailer := auth.NewMailer(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPassword, cfg.SMTPFrom)
+	svc.SetMailer(mailer)
+
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -48,11 +55,24 @@ func main() {
 	bg.Add(1)
 	go func() { defer bg.Done(); mon.Run(rootCtx) }()
 
+	// 指标历史引擎：进程内环形缓冲，容量由历史窗口/采样间隔换算并夹在安全区间，
+	// 仅内存态（重启清空）；告警规则与事件另落 SQLite，二者构成混合存储。
+	historyEngine := metrics.New(metrics.CapacityFor(cfg.MetricsHistoryWindow, cfg.SampleInterval))
+
 	// 后台资源采样器：定时采样在线节点 → 内存缓存 → SSE 广播，替代前端 stats 轮询。
 	smp := sampler.New(cfg, st, svc, broker)
+	smp.SetHistoryEngine(historyEngine)
 	svc.SetSnapshotProvider(smp)
+	svc.SetHistoryProvider(smp)
 	bg.Add(1)
 	go func() { defer bg.Done(); smp.Run(rootCtx) }()
+
+	// 告警评估引擎：单 goroutine 顺序消费事件总线，状态机内存态随进程存活，
+	// 启动时以库内未 resolve 的 firing 事件重建基准；Sink 负责落库、SSE 与三通道通知。
+	alertSink := alert.NewPersistentSink(st, broker, mailer, cfg.AlertWebhookURL, cfg.AlertEmailTo)
+	alertEngine := alert.New(st, broker, alertSink, 0)
+	bg.Add(1)
+	go func() { defer bg.Done(); alertEngine.Run(rootCtx) }()
 
 	handler := api.NewHandler(svc)
 	router, err := handler.NewRouter()
