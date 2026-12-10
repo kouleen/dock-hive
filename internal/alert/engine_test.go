@@ -130,6 +130,7 @@ func TestEngineRuleNodeScope(t *testing.T) {
 }
 
 // TestEngineContainerExitedGrace 容器连续缺失达宽限轮次才 fire，重新出现 resolve。
+// 夹具复刻生产结构：map 以容器完整 ID 为键，名称挂在 value.Name 上（StatsBatch 口径）。
 func TestEngineContainerExitedGrace(t *testing.T) {
 	e, st, _, sink := newTestEngine(t, 2)
 	mustCreateRule(t, st, model.AlertRule{
@@ -140,7 +141,9 @@ func TestEngineContainerExitedGrace(t *testing.T) {
 	now := time.Now()
 	envWithout := sampler.ContainerStatsEnvelope{
 		NodeID: 3, SampledAt: now,
-		Stats: map[string]*dockclient.ContainerStats{"other": {CPUPercent: 1}},
+		Stats: map[string]*dockclient.ContainerStats{
+			"cid-other-0000000000000000000000000000000000000000000000000000001": {Name: "other", CPUPercent: 1},
+		},
 	}
 
 	e.handleContainerStats(context.Background(), envWithout)
@@ -153,17 +156,20 @@ func TestEngineContainerExitedGrace(t *testing.T) {
 		t.Fatalf("连续缺失 2 轮应 fire web 退出，实际 fire=%d", sink.fireCount())
 	}
 
-	// 容器重新出现 → resolve。
+	// 容器重新出现（ID 键 + Name 回填）→ resolve。
 	e.handleContainerStats(context.Background(), sampler.ContainerStatsEnvelope{
 		NodeID: 3, SampledAt: now.Add(2 * time.Second),
-		Stats: map[string]*dockclient.ContainerStats{"web": {CPUPercent: 2}},
+		Stats: map[string]*dockclient.ContainerStats{
+			"cid-web-00000000000000000000000000000000000000000000000000000001": {Name: "web", CPUPercent: 2},
+		},
 	})
 	if len(sink.resolved) != 1 {
 		t.Fatalf("容器恢复应 resolve，实际 %d 条", len(sink.resolved))
 	}
 }
 
-// TestEngineContainerThreshold 容器 CPU 阈值规则按名取值评估。
+// TestEngineContainerThreshold 容器 CPU 阈值规则按容器名在 ID-keyed map 中定位并评估。
+// 回归用例：旧实现直接用名字索引 map（键是完整 ID），导致容器阈值规则静默永不 fire。
 func TestEngineContainerThreshold(t *testing.T) {
 	e, st, _, sink := newTestEngine(t, 0)
 	mustCreateRule(t, st, model.AlertRule{
@@ -174,10 +180,62 @@ func TestEngineContainerThreshold(t *testing.T) {
 	now := time.Now()
 	e.handleContainerStats(context.Background(), sampler.ContainerStatsEnvelope{
 		NodeID: 3, SampledAt: now,
-		Stats: map[string]*dockclient.ContainerStats{"web": {CPUPercent: 60}},
+		Stats: map[string]*dockclient.ContainerStats{
+			"cid-web-00000000000000000000000000000000000000000000000000000001": {Name: "web", ShortID: "cid-web-0000", CPUPercent: 60},
+		},
 	})
 	if sink.fireCount() != 1 || sink.fired[0].ObservedValue != 60 {
-		t.Fatalf("容器 CPU 越限应 fire 且记录观测值，实际 %+v", sink.fired)
+		t.Fatalf("按名称命中 ID-keyed 容器后 CPU 越限应 fire，实际 %+v", sink.fired)
+	}
+}
+
+// TestFindContainerStats 覆盖容器标识的三种匹配路径与缺失场景。
+func TestFindContainerStats(t *testing.T) {
+	fullID := "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+	stats := map[string]*dockclient.ContainerStats{
+		fullID: {Name: "srs-server", ShortID: "abcdef123456", CPUPercent: 15.4},
+	}
+
+	cases := []struct {
+		name  string
+		match string
+		ok    bool
+	}{
+		{"按容器名匹配（规则表单主路径）", "srs-server", true},
+		{"按短 ID 匹配", "abcdef123456", true},
+		{"按完整 ID 匹配", fullID, true},
+		{"不存在的容器名", "ghost", false},
+		{"空标识", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, ok := findContainerStats(stats, tc.match)
+			if ok != tc.ok {
+				t.Fatalf("match=%q ok=%v, want %v", tc.match, ok, tc.ok)
+			}
+			if ok && st.CPUPercent != 15.4 {
+				t.Fatalf("命中错误的容器: %+v", st)
+			}
+		})
+	}
+}
+
+// TestEngineContainerThresholdSkipsWhenAbsent 容器本轮缺席时阈值规则不评估、不误报。
+func TestEngineContainerThresholdSkipsWhenAbsent(t *testing.T) {
+	e, st, _, sink := newTestEngine(t, 0)
+	mustCreateRule(t, st, model.AlertRule{
+		Name: "web-cpu", Enabled: true, TargetType: model.AlertTargetContainer,
+		Metric: model.MetricContainerCPU, NodeID: 0, ContainerMatch: "web",
+		Operator: model.OperatorGT, Threshold: 50,
+	})
+	e.handleContainerStats(context.Background(), sampler.ContainerStatsEnvelope{
+		NodeID: 3, SampledAt: time.Now(),
+		Stats: map[string]*dockclient.ContainerStats{
+			"cid-other-0000000000000000000000000000000000000000000000000000001": {Name: "other", CPUPercent: 99},
+		},
+	})
+	if sink.fireCount() != 0 {
+		t.Fatalf("目标容器缺席时不应 fire，实际 %+v", sink.fired)
 	}
 }
 

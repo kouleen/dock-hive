@@ -35,6 +35,7 @@ func Open(dbPath string) (*Store, error) {
 		&model.Node{}, &model.AuditLog{},
 		&model.Role{}, &model.User{}, &model.RoleNode{}, &model.UserNode{},
 		&model.AlertRule{}, &model.AlertEvent{},
+		&model.MetricPoint{},
 	); err != nil {
 		return nil, fmt.Errorf("数据库迁移失败: %w", err)
 	}

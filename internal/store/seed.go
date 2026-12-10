@@ -24,6 +24,7 @@ func builtInRoleSpecs() []builtInRoleSpec {
 		auth.PermImageView,
 		auth.PermNetworkView,
 		auth.PermVolumeView,
+		auth.PermComposeView,
 		auth.PermAuditView,
 	}
 	// operator 拥有除 user:manage 外的全部权限点。

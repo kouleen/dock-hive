@@ -79,31 +79,38 @@ func TestBackfillBuiltInRolePermissionsUnion(t *testing.T) {
 		t.Fatalf("补齐报错: %v", err)
 	}
 
-	// 4. admin：旧权限全保留 + 两个监控权限。
+	// 4. admin：旧权限全保留 + 监控与 compose 的查看/管理权限。
 	adminPerms := loadRolePerms(t, s, model.RoleAdmin)
-	for _, want := range append(oldAdmin, auth.PermMonitorView, auth.PermMonitorManage) {
+	for _, want := range append(oldAdmin,
+		auth.PermMonitorView, auth.PermMonitorManage,
+		auth.PermComposeView, auth.PermComposeManage) {
 		if !containsPerm(adminPerms, want) {
 			t.Fatalf("admin 缺少权限 %s，实际 %v", want, adminPerms)
 		}
 	}
 
-	// 5. operator：旧权限全保留 + 两个监控权限。
+	// 5. operator：旧权限全保留 + 监控与 compose 的查看/管理权限。
 	operatorPerms := loadRolePerms(t, s, model.RoleOperator)
-	for _, want := range append(oldOperator, auth.PermMonitorView, auth.PermMonitorManage) {
+	for _, want := range append(oldOperator,
+		auth.PermMonitorView, auth.PermMonitorManage,
+		auth.PermComposeView, auth.PermComposeManage) {
 		if !containsPerm(operatorPerms, want) {
 			t.Fatalf("operator 缺少权限 %s，实际 %v", want, operatorPerms)
 		}
 	}
 
-	// 6. viewer：只补 view，绝不授予 manage。
+	// 6. viewer：只补 view（监控 + compose），绝不授予任何 manage。
 	viewerPerms := loadRolePerms(t, s, model.RoleViewer)
-	for _, want := range append(oldViewer, auth.PermMonitorView) {
+	for _, want := range append(oldViewer, auth.PermMonitorView, auth.PermComposeView) {
 		if !containsPerm(viewerPerms, want) {
 			t.Fatalf("viewer 缺少权限 %s，实际 %v", want, viewerPerms)
 		}
 	}
 	if containsPerm(viewerPerms, auth.PermMonitorManage) {
 		t.Fatal("viewer 不应被授予 monitor:manage")
+	}
+	if containsPerm(viewerPerms, auth.PermComposeManage) {
+		t.Fatal("viewer 不应被授予 compose:manage")
 	}
 
 	// 7. 自定义角色权限保持原样。
@@ -151,9 +158,15 @@ func TestOpenAppliesMonitorBackfill(t *testing.T) {
 	if !containsPerm(viewerPerms, auth.PermMonitorView) {
 		t.Fatalf("全新库 viewer 应在 Open 补齐后具备 monitor:view，实际 %v", viewerPerms)
 	}
+	if !containsPerm(viewerPerms, auth.PermComposeView) {
+		t.Fatalf("全新库 viewer 应具备 compose:view，实际 %v", viewerPerms)
+	}
 	adminPerms := loadRolePerms(t, s, model.RoleAdmin)
 	if !containsPerm(adminPerms, auth.PermMonitorManage) {
 		t.Fatalf("全新库 admin 应具备 monitor:manage，实际 %v", adminPerms)
+	}
+	if !containsPerm(adminPerms, auth.PermComposeManage) {
+		t.Fatalf("全新库 admin 应具备 compose:manage，实际 %v", adminPerms)
 	}
 }
 

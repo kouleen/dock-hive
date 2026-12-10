@@ -210,14 +210,14 @@ func (e *Engine) handleContainerStats(ctx context.Context, env sampler.Container
 		key := TargetKey{RuleID: rule.ID, NodeID: env.NodeID, Container: rule.ContainerMatch}
 
 		if rule.Metric == model.MetricContainerExited {
-			_, present := env.Stats[rule.ContainerMatch]
+			_, present := findContainerStats(env.Stats, rule.ContainerMatch)
 			dec, st := evaluateExited(e.stateOf(key), present, e.graceRounds, now, rule.Cooldown)
 			e.applyDecision(ctx, dec, &rule, key, 0, st, now)
 			continue
 		}
 
-		st := env.Stats[rule.ContainerMatch]
-		if st == nil {
+		st, ok := findContainerStats(env.Stats, rule.ContainerMatch)
+		if !ok {
 			// 阈值规则在容器缺席本轮时不评估，缺失判定统一交给 exited 规则与宽限逻辑。
 			continue
 		}
@@ -317,6 +317,31 @@ func containerMetricValue(metric string, st *dockclient.ContainerStats) float64 
 	default:
 		return st.CPUPercent
 	}
+}
+
+// findContainerStats 按规则里的容器标识在采样结果中定位目标容器。
+//
+// 关键事实：StatsBatch 产出的 map 以容器完整 ID 为键，可读名称只挂在 value.Name 上
+// （见 service/container.go 与 dockclient.AttachContainerMeta），而规则的 ContainerMatch
+// 来自前端表单，用户填的是容器名。直接用名字索引 ID-keyed map 必然得到 nil，
+// 容器阈值规则会静默永不评估、exited 规则则会反向误报「持续缺失」。
+// 匹配顺序：完整 ID（map 原生键，兼容粘贴 ID 的规则）→ Name → ShortID。
+func findContainerStats(stats map[string]*dockclient.ContainerStats, match string) (*dockclient.ContainerStats, bool) {
+	if match == "" {
+		return nil, false
+	}
+	if st, ok := stats[match]; ok {
+		return st, true
+	}
+	for _, st := range stats {
+		if st == nil {
+			continue
+		}
+		if st.Name == match || st.ShortID == match {
+			return st, true
+		}
+	}
+	return nil, false
 }
 
 // buildMessage 生成人类可读的告警消息，状态类指标不带数值比较文案。

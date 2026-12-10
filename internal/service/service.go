@@ -3,6 +3,7 @@ package service
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/kouleen/dock-hive/internal/auth"
@@ -27,6 +28,10 @@ type Service struct {
 	verifyCodes *auth.ExpireMap[string, string]
 	resendGuard *auth.ExpireMap[string, struct{}]
 	mailer      codeSender
+
+	// composeBinaryCache 按节点 ID 缓存探测到的 compose CLI 形态（docker compose / docker-compose），
+	// sync.Map 零值可用，无需在 New 中初始化；仅缓存成功结果，失败不缓存以便节点装好后免重启生效。
+	composeBinaryCache sync.Map
 }
 
 // New 创建业务服务。

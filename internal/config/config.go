@@ -41,10 +41,19 @@ type Config struct {
 	// MetricsHistoryWindow 节点/容器指标在进程内环形缓冲中保留的时间窗口，默认 60m；
 	// 仅内存态，进程重启后曲线历史清空，告警事件不受影响（落 SQLite）。
 	MetricsHistoryWindow time.Duration
+	// MetricsRetention 节点级原始指标点在 SQLite（metric_points 表）中的保留期，默认 24h；
+	// 后台持久化组件定时删除超时记录。仅节点级点落库，容器级点仍只留内存环形缓冲。
+	MetricsRetention time.Duration
+	// MetricsFlushInterval 指标点攒批刷盘间隔，默认 30s；采样帧先进内存队列，
+	// 到点用单事务批量写入，避免每 5s 采样都触发一次磁盘 IO。
+	MetricsFlushInterval time.Duration
 	// AlertWebhookURL 告警 Webhook 通道的全局接收地址；为空表示该通道未配置，启用时安全跳过。
 	AlertWebhookURL string
 	// AlertEmailTo 告警邮件收件人，逗号分隔；为空时回退发给启用中的 admin 邮箱。
 	AlertEmailTo string
+	// ComposeTimeout SSH 节点上单条 docker compose 编排命令的执行超时，默认 120s。
+	// up/pull 可能触发镜像拉取或构建，耗时显著高于普通 Docker API 调用，独立配置避免被采样类短超时误杀。
+	ComposeTimeout time.Duration
 }
 
 // Load 从环境变量读取配置，缺省时使用内置默认值。
@@ -66,8 +75,11 @@ func Load() *Config {
 		SMTPPassword:           getenv("DOCKHIVE_SMTP_PASSWORD", ""),
 		SMTPFrom:               getenv("DOCKHIVE_SMTP_FROM", ""),
 		MetricsHistoryWindow:   loadMetricsHistoryWindow(),
+		MetricsRetention:       loadMetricsRetention(),
+		MetricsFlushInterval:   loadMetricsFlushInterval(),
 		AlertWebhookURL:        getenv("DOCKHIVE_ALERT_WEBHOOK_URL", ""),
 		AlertEmailTo:           getenv("DOCKHIVE_ALERT_EMAIL_TO", ""),
+		ComposeTimeout:         loadComposeTimeout(),
 	}
 }
 
@@ -128,6 +140,36 @@ func loadMetricsHistoryWindow() time.Duration {
 		return d
 	}
 	return defaultWindow
+}
+
+// loadMetricsRetention 读取原始指标点的 SQLite 保留期，默认 24h；
+// 非正值或非法格式回退默认，避免淘汰条件把新写入的数据立即删除。
+func loadMetricsRetention() time.Duration {
+	const defaultRetention = 24 * time.Hour
+	if d := getdur("DOCKHIVE_METRICS_RETENTION", defaultRetention); d > 0 {
+		return d
+	}
+	return defaultRetention
+}
+
+// loadMetricsFlushInterval 读取指标攒批刷盘间隔，默认 30s；
+// 非正值或非法格式回退默认，避免零间隔让 Ticker panic 或忙等空转。
+func loadMetricsFlushInterval() time.Duration {
+	const defaultInterval = 30 * time.Second
+	if d := getdur("DOCKHIVE_METRICS_FLUSH_INTERVAL", defaultInterval); d > 0 {
+		return d
+	}
+	return defaultInterval
+}
+
+// loadComposeTimeout 读取单条 compose 编排命令的执行超时，默认 120s；
+// 非正值或非法格式回退默认，避免 up/pull 等长命令被零/负时长立即取消。
+func loadComposeTimeout() time.Duration {
+	const defaultTimeout = 120 * time.Second
+	if d := getdur("DOCKHIVE_COMPOSE_TIMEOUT", defaultTimeout); d > 0 {
+		return d
+	}
+	return defaultTimeout
 }
 
 func getenv(key, def string) string {

@@ -9,13 +9,23 @@ import (
 	"github.com/kouleen/dock-hive/internal/model"
 )
 
-// builtInMonitorGrants 各内置角色在监控告警特性上线后需要并集补齐的权限点。
+// builtInBackfillGrants 各内置角色在新特性上线后需要并集补齐的权限点。
 // admin/operator 拿查看+管理，viewer 仅查看；其余权限不在此处理，保持既有自定义。
-func builtInMonitorGrants() map[string][]auth.Permission {
+// 新增权限点时在此登记，否则老库内置角色（SeedRoles 对已存在角色会跳过）永远拿不到新权限。
+func builtInBackfillGrants() map[string][]auth.Permission {
 	return map[string][]auth.Permission{
-		model.RoleAdmin:    {auth.PermMonitorView, auth.PermMonitorManage},
-		model.RoleOperator: {auth.PermMonitorView, auth.PermMonitorManage},
-		model.RoleViewer:   {auth.PermMonitorView},
+		model.RoleAdmin: {
+			auth.PermMonitorView, auth.PermMonitorManage,
+			auth.PermComposeView, auth.PermComposeManage,
+		},
+		model.RoleOperator: {
+			auth.PermMonitorView, auth.PermMonitorManage,
+			auth.PermComposeView, auth.PermComposeManage,
+		},
+		model.RoleViewer: {
+			auth.PermMonitorView,
+			auth.PermComposeView,
+		},
 	}
 }
 
@@ -23,7 +33,7 @@ func builtInMonitorGrants() map[string][]auth.Permission {
 // 只增不删，保留管理员对内建角色既有的自定义权限集合；非内置的自定义角色完全不动。
 // 必须独立于 SeedRoles（后者对已存在角色直接跳过），否则老库角色永远拿不到新权限点。
 func BackfillBuiltInRolePermissions(db *gorm.DB) error {
-	for code, extra := range builtInMonitorGrants() {
+	for code, extra := range builtInBackfillGrants() {
 		var role model.Role
 		err := db.Where("code = ? AND built_in = ?", code, true).First(&role).Error
 		if err == gorm.ErrRecordNotFound {

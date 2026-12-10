@@ -693,3 +693,36 @@ body.auth-screen .content { padding: 0; }
   .filter-bar { width: 100%; }
   .filter-bar .input-sm { flex: 1; }
 }
+
+/* Docker Compose 编排 */
+.compose-tip {
+  margin: 12px 16px 0; padding: 10px 14px;
+  border-radius: var(--radius-sm); font-size: 13px; line-height: 1.6;
+  border: 1px solid var(--border);
+}
+.compose-tip.ok { background: var(--green-weak); color: var(--green); border-color: #b7e4c7; }
+.compose-tip.warn { background: var(--amber-weak); color: var(--amber); border-color: #f0d9a8; }
+.compose-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+
+/* 项目聚合日志/命令输出：与 .log-box 同一套深色终端配色，保持视觉一致。 */
+.log-pre {
+  margin: 0; max-height: 46vh; overflow: auto;
+  background: #0f172a; color: #d8e0ee;
+  border-radius: var(--radius-sm); padding: 10px 14px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px; line-height: 1.6;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.log-pre.cmd { background: var(--gray-weak); color: var(--text); max-height: 120px; }
+.result-status {
+  padding: 10px 14px; border-radius: var(--radius-sm);
+  font-size: 13.5px; font-weight: 600;
+}
+.result-status.ok { background: var(--green-weak); color: var(--green); }
+.result-status.fail { background: var(--red-weak); color: var(--red); }
+
+@media (max-width: 860px) {
+  .compose-tip { margin: 10px 12px 0; }
+  .log-pre { max-height: 56vh; }
+  .compose-actions .btn { flex: 1 1 auto; }
+}

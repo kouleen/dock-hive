@@ -141,6 +141,50 @@ func TestMetricsHistoryWindow(t *testing.T) {
 	}
 }
 
+func TestMetricsRetention(t *testing.T) {
+	// 默认 24h。
+	t.Setenv("DOCKHIVE_METRICS_RETENTION", "")
+	if got := Load().MetricsRetention; got != 24*time.Hour {
+		t.Fatalf("默认指标保留期 = %v, want 24h", got)
+	}
+
+	// 自定义保留期生效。
+	t.Setenv("DOCKHIVE_METRICS_RETENTION", "12h")
+	if got := Load().MetricsRetention; got != 12*time.Hour {
+		t.Fatalf("环境变量覆盖保留期 = %v, want 12h", got)
+	}
+
+	// 0/负值/非法时长会把新点立即淘汰或无法解析，必须回退默认 24h。
+	for _, bad := range []string{"0s", "-1h", "nope"} {
+		t.Setenv("DOCKHIVE_METRICS_RETENTION", bad)
+		if got := Load().MetricsRetention; got != 24*time.Hour {
+			t.Fatalf("非法保留期 %q 应回退 24h, got %v", bad, got)
+		}
+	}
+}
+
+func TestMetricsFlushInterval(t *testing.T) {
+	// 默认 30s。
+	t.Setenv("DOCKHIVE_METRICS_FLUSH_INTERVAL", "")
+	if got := Load().MetricsFlushInterval; got != 30*time.Second {
+		t.Fatalf("默认刷盘间隔 = %v, want 30s", got)
+	}
+
+	// 自定义间隔生效。
+	t.Setenv("DOCKHIVE_METRICS_FLUSH_INTERVAL", "10s")
+	if got := Load().MetricsFlushInterval; got != 10*time.Second {
+		t.Fatalf("环境变量覆盖刷盘间隔 = %v, want 10s", got)
+	}
+
+	// 0/负值/非法时长会让 Ticker panic 或忙等，必须回退默认 30s。
+	for _, bad := range []string{"0s", "-5s", "nope"} {
+		t.Setenv("DOCKHIVE_METRICS_FLUSH_INTERVAL", bad)
+		if got := Load().MetricsFlushInterval; got != 30*time.Second {
+			t.Fatalf("非法刷盘间隔 %q 应回退 30s, got %v", bad, got)
+		}
+	}
+}
+
 func TestAlertChannelConfig(t *testing.T) {
 	// 默认两个告警通道配置均为空，表示未配置时安全跳过。
 	t.Setenv("DOCKHIVE_ALERT_WEBHOOK_URL", "")
@@ -158,5 +202,27 @@ func TestAlertChannelConfig(t *testing.T) {
 	}
 	if cfg.AlertEmailTo != "a@x.com,b@x.com" {
 		t.Fatalf("告警收件人覆盖未生效: %q", cfg.AlertEmailTo)
+	}
+}
+
+func TestComposeTimeout(t *testing.T) {
+	// 默认 120s，给 up/pull 等长命令留足执行窗口。
+	t.Setenv("DOCKHIVE_COMPOSE_TIMEOUT", "")
+	if got := Load().ComposeTimeout; got != 120*time.Second {
+		t.Fatalf("默认 compose 超时 = %v, want 120s", got)
+	}
+
+	// 自定义时长生效。
+	t.Setenv("DOCKHIVE_COMPOSE_TIMEOUT", "60s")
+	if got := Load().ComposeTimeout; got != 60*time.Second {
+		t.Fatalf("环境变量覆盖 compose 超时 = %v, want 60s", got)
+	}
+
+	// 0/负值/非法时长会让长命令被立即取消，必须回退默认 120s。
+	for _, bad := range []string{"0s", "-10s", "nope"} {
+		t.Setenv("DOCKHIVE_COMPOSE_TIMEOUT", bad)
+		if got := Load().ComposeTimeout; got != 120*time.Second {
+			t.Fatalf("非法 compose 超时 %q 应回退 120s, got %v", bad, got)
+		}
 	}
 }

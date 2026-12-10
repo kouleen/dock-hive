@@ -2,7 +2,9 @@ package service
 
 import (
 	"testing"
+	"time"
 
+	"github.com/kouleen/dock-hive/internal/config"
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/hoststats"
 )
@@ -60,5 +62,23 @@ func TestClampPercent(t *testing.T) {
 		if got := clampPercent(c.in); got != c.want {
 			t.Fatalf("clampPercent(%v) = %v, want %v", c.in, got, c.want)
 		}
+	}
+}
+
+// TestSampleBudget 验证整轮采样时间盒为各支路预算之和：
+// 非 SSH 节点只有拨号+批次；SSH 节点额外叠加主机命令预算，
+// 保证主机采集不再挤占 StatsBatch 的截止时间（容器批量撞线缺数的根因）。
+func TestSampleBudget(t *testing.T) {
+	cfg := &config.Config{
+		NodeDialTimeout: 8 * time.Second,
+		StatsTimeout:    10 * time.Second,
+	}
+	base := 18 * time.Second
+	if got := sampleBudget(cfg, false); got != base {
+		t.Fatalf("非 SSH 预算 = %v, want %v", got, base)
+	}
+	sshWant := base + hoststats.CmdTimeout
+	if got := sampleBudget(cfg, true); got != sshWant {
+		t.Fatalf("SSH 预算 = %v, want %v（应含主机命令超时 %v）", got, sshWant, hoststats.CmdTimeout)
 	}
 }

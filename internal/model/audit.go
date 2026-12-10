@@ -15,6 +15,7 @@ const (
 	ResourceImage     = "image"
 	ResourceNetwork   = "network"
 	ResourceVolume    = "volume"
+	ResourceCompose   = "compose"
 	ResourceUser      = "user"
 	ResourceRole      = "role"
 	ResourceAlert     = "alert"

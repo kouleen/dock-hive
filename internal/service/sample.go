@@ -7,6 +7,7 @@ import (
 
 	"github.com/docker/docker/api/types"
 
+	"github.com/kouleen/dock-hive/internal/config"
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/hoststats"
 	"github.com/kouleen/dock-hive/internal/model"
@@ -41,7 +42,10 @@ type NodeSample struct {
 // 形成数十个百分点的系统性正偏差。先采集让测量窗口落在静默期；容器批次与磁盘占用随后
 // 并发执行，各路失败互不阻断（部分结果容忍），任何一路异常都不会拖垮其余指标。
 func (s *Service) SampleNode(ctx context.Context, n *model.Node) (*NodeSample, error) {
-	ctx, cancel := context.WithTimeout(ctx, s.cfg.StatsTimeout)
+	// 整轮时间盒 = 各支路独立预算之和，而非让所有支路共享同一个 StatsTimeout 截止时间：
+	// SSH 节点支路零的主机采集（最多 hoststats.CmdTimeout）此前会先吃掉一块预算，
+	// 导致 StatsBatch 在 16 容器节点上拿不到完整 StatsTimeout，尾部容器批量撞线被静默跳过。
+	ctx, cancel := context.WithTimeout(ctx, sampleBudget(s.cfg, n.Mode == model.NodeModeSSH))
 	defer cancel()
 
 	cli, err := s.manager.Get(ctx, n)
@@ -171,4 +175,15 @@ func clampPercent(v float64) float64 {
 	default:
 		return v
 	}
+}
+
+// sampleBudget 计算单节点整轮采样的总时间盒：Info 拨号预算 + Docker 批次预算，
+// SSH 节点再加主机命令预算。各支路内部仍有自己的独立超时，这里只是它们的上界之和，
+// 保证任一慢支路不会挤占另一支路的截止时间。抽成纯函数便于无依赖单测预算口径。
+func sampleBudget(cfg *config.Config, ssh bool) time.Duration {
+	budget := cfg.NodeDialTimeout + cfg.StatsTimeout
+	if ssh {
+		budget += hoststats.CmdTimeout
+	}
+	return budget
 }

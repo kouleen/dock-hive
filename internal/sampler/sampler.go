@@ -26,6 +26,18 @@ type nodeSampler interface {
 	SampleNode(ctx context.Context, n *model.Node) (*service.NodeSample, error)
 }
 
+// metricSink 接收采样帧用于持久化（metricstore.Store 实现）。
+// 落库失败由实现内部吞掉并重试，采样器不处理错误，保证持久化层故障不阻断采样与 SSE。
+type metricSink interface {
+	RecordNode(nodeID uint, stats *dockclient.NodeStats)
+}
+
+// metricPointReader 按时间窗口读取已落库的节点级历史点，供进程重启后回填曲线，
+// 与内存环形缓冲拼接成完整的首屏历史。
+type metricPointReader interface {
+	QueryNodePoints(nodeID uint, from, to time.Time, limit int) ([]*dockclient.NodeStats, error)
+}
+
 // NodeStatsEnvelope 节点级指标的 SSE 载荷。
 type NodeStatsEnvelope struct {
 	NodeID uint                  `json:"node_id"`
@@ -45,11 +57,13 @@ func (e ContainerStatsEnvelope) EventNodeID() uint { return e.NodeID }
 
 // Sampler 后台采样器：定时采样、内存缓存、SSE 广播三位一体。
 type Sampler struct {
-	cfg     *config.Config
-	store   *store.Store
-	svc     nodeSampler
-	broker  *event.Broker
-	history *metrics.Engine
+	cfg         *config.Config
+	store       *store.Store
+	svc         nodeSampler
+	broker      *event.Broker
+	history     *metrics.Engine
+	sink        metricSink
+	pointReader metricPointReader
 
 	mu             sync.RWMutex
 	nodeStats      map[uint]*dockclient.NodeStats
@@ -60,6 +74,13 @@ type Sampler struct {
 // SetHistoryEngine 注入指标历史环形缓冲引擎。未注入时采样链路照常工作，
 // 仅历史查询返回空序列，便于旧单测以结构体字面量构造 Sampler。
 func (s *Sampler) SetHistoryEngine(e *metrics.Engine) { s.history = e }
+
+// SetMetricStore 注入 SQLite 指标持久化组件（同时满足写 sink 与读 reader 两个角色）。
+// 未注入时采样与历史查询维持纯内存态行为，与旧版本完全一致。
+func (s *Sampler) SetMetricStore(sink metricSink, reader metricPointReader) {
+	s.sink = sink
+	s.pointReader = reader
+}
 
 // New 创建采样器。
 func New(cfg *config.Config, st *store.Store, svc *service.Service, b *event.Broker) *Sampler {
@@ -145,6 +166,12 @@ func (s *Sampler) sampleOne(ctx context.Context, n *model.Node) {
 		s.history.AppendContainers(n.ID, sample.ContainerStats)
 	}
 
+	// 节点级原始点异步入队等待攒批落 SQLite（24h 温数据）；
+	// 仅内存入队、无 IO，失败由 metricstore 内部消化，不影响下面的 SSE 广播。
+	if s.sink != nil {
+		s.sink.RecordNode(n.ID, sample.NodeStats)
+	}
+
 	s.broker.Publish(event.Event{
 		Type: event.TypeNodeStats,
 		Data: NodeStatsEnvelope{NodeID: n.ID, Stats: sample.NodeStats},
@@ -186,18 +213,46 @@ func (s *Sampler) Snapshot(nodeID uint) (*dockclient.NodeStats, map[string]*dock
 	return s.nodeStats[nodeID], s.containerStats[nodeID], s.sampledAt[nodeID]
 }
 
-// MetricsHistory 实现 service.HistoryProvider，返回节点环形缓冲中的历史序列拷贝。
-// 未注入历史引擎或该节点从无成功采样时，返回空切片/空 map（非 null），
-// 与「重启后历史为空」的内存态口径一致。
+// MetricsHistory 实现 service.HistoryProvider，返回节点历史序列：
+// 内存环形缓冲承载最近一个历史窗口（默认 60min），SQLite 承载保留期内（默认 24h）
+// 的更早原始点。环形缓冲已满时直接返回、零数据库开销；缓冲较短（典型为进程重启后）
+// 时用库内早于环形最旧点的记录回填，两者按时间严格拼接、无重叠。
+// 容器级点仅存内存环形缓冲，不参与库内回填。未注入任一组件时优雅降级为纯内存口径。
 func (s *Sampler) MetricsHistory(nodeID uint) dockclient.MetricsHistory {
 	empty := dockclient.MetricsHistory{
 		NodeStats:      []*dockclient.NodeStats{},
 		ContainerStats: map[string][]*dockclient.ContainerStats{},
 	}
-	if s.history == nil {
-		return empty
+	hist := empty
+	if s.history != nil {
+		hist = s.history.Snapshot(nodeID)
 	}
-	return s.history.Snapshot(nodeID)
+	if s.pointReader == nil || s.cfg == nil {
+		return hist
+	}
+
+	// 前端只消费最近 capacity 个点（与环形窗口同口径），缓冲已满则无需查库。
+	capacity := metrics.CapacityFor(s.cfg.MetricsHistoryWindow, s.cfg.SampleInterval)
+	if len(hist.NodeStats) >= capacity {
+		return hist
+	}
+
+	from := time.Now().Add(-s.cfg.MetricsRetention)
+	// to 取环形最旧点时间且查询用严格小于，边界点不重复；缓冲为空时 to 留零值表示无上界。
+	var to time.Time
+	if len(hist.NodeStats) > 0 {
+		to = hist.NodeStats[0].SampledAt
+	}
+	older, err := s.pointReader.QueryNodePoints(nodeID, from, to, capacity-len(hist.NodeStats))
+	if err != nil || len(older) == 0 {
+		// 查库失败降级为纯内存结果，监控页仍可由 SSE 续接，绝不因持久层故障返回 500。
+		return hist
+	}
+	merged := make([]*dockclient.NodeStats, 0, len(older)+len(hist.NodeStats))
+	merged = append(merged, older...)
+	merged = append(merged, hist.NodeStats...)
+	hist.NodeStats = merged
+	return hist
 }
 
 // 编译期保证 Sampler 满足 service 的两个提供者接口，可被注入 Service。

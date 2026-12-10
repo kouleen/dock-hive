@@ -21,9 +21,10 @@ const (
 	// cpuSampleWindow 两次读取 /proc/stat 的间隔：间隔越短采样越轻，
 	// 过短则 jiffies 增量粗糙。300ms 在公网 SSH 上开销可接受。
 	cpuSampleWindow = 300 * time.Millisecond
-	// hostCmdTimeout 单节点主机指标命令的独立超时，必须小于采样总超时 StatsTimeout，
-	// 远端卡死时由 RunCommandContext 主动关闭 session，避免每轮采样泄漏 goroutine。
-	hostCmdTimeout = 6 * time.Second
+	// CmdTimeout 单节点主机指标命令的独立超时；远端卡死时由 RunCommandContext
+	// 主动关闭 session，避免每轮采样泄漏 goroutine。导出供 service 层计算整轮采样预算，
+	// 使主机采集与 StatsBatch 各自享有独立时间盒而非共享同一个 StatsTimeout 截止时间。
+	CmdTimeout = 6 * time.Second
 
 	markerProcStat = "===DOCKHIVE_PROCSTAT==="
 	markerMemInfo  = "===DOCKHIVE_MEMINFO==="
@@ -47,7 +48,7 @@ type Stats struct {
 
 // Collect 在节点上执行一次主机指标采集脚本并解析输出。
 func Collect(ctx context.Context, runner Runner, n *model.Node) (*Stats, error) {
-	cmdCtx, cancel := context.WithTimeout(ctx, hostCmdTimeout)
+	cmdCtx, cancel := context.WithTimeout(ctx, CmdTimeout)
 	defer cancel()
 	out, err := runner.RunCommandContext(cmdCtx, n, buildScript())
 	if err != nil {

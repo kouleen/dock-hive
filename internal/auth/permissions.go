@@ -27,6 +27,10 @@ const (
 	PermVolumeView   Permission = "volume:view"
 	PermVolumeManage Permission = "volume:manage"
 
+	// Docker Compose 项目编排。
+	PermComposeView   Permission = "compose:view"
+	PermComposeManage Permission = "compose:manage"
+
 	// 操作审计只读。
 	PermAuditView Permission = "audit:view"
 
@@ -53,6 +57,7 @@ func AllPermissions() []Permission {
 		PermImageView, PermImageManage,
 		PermNetworkView, PermNetworkManage,
 		PermVolumeView, PermVolumeManage,
+		PermComposeView, PermComposeManage,
 		PermAuditView,
 		PermMonitorView, PermMonitorManage,
 		PermUserManage,
@@ -67,6 +72,7 @@ func PermissionCatalog() []PermissionGroup {
 		{Resource: "image", Label: "镜像", Permissions: []Permission{PermImageView, PermImageManage}},
 		{Resource: "network", Label: "网络", Permissions: []Permission{PermNetworkView, PermNetworkManage}},
 		{Resource: "volume", Label: "数据卷", Permissions: []Permission{PermVolumeView, PermVolumeManage}},
+		{Resource: "compose", Label: "Compose 编排", Permissions: []Permission{PermComposeView, PermComposeManage}},
 		{Resource: "audit", Label: "审计", Permissions: []Permission{PermAuditView}},
 		{Resource: "monitor", Label: "监控告警", Permissions: []Permission{PermMonitorView, PermMonitorManage}},
 		{Resource: "user", Label: "用户与权限", Permissions: []Permission{PermUserManage}},
@@ -86,6 +92,8 @@ func PermissionLabels() map[Permission]string {
 		PermNetworkManage:   "管理网络",
 		PermVolumeView:      "查看数据卷",
 		PermVolumeManage:    "管理数据卷",
+		PermComposeView:     "查看 Compose 项目",
+		PermComposeManage:   "执行 Compose 编排",
 		PermAuditView:       "查看审计",
 		PermMonitorView:     "查看监控告警",
 		PermMonitorManage:   "管理告警规则",

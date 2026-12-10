@@ -105,6 +105,15 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		secured.POST("/nodes/:id/volumes", h.requirePermission(auth.PermVolumeManage), h.createVolume)
 		secured.DELETE("/nodes/:id/volumes", h.requirePermission(auth.PermVolumeManage), h.removeVolume)
 
+		// Docker Compose 编排。项目发现/服务/日志走 Docker API（四种模式通用，compose:view）；
+		// up/down/pull/config 走 SSH CLI（compose:manage，仅 SSH 节点）；项目级启停走 SDK（compose:manage）。
+		secured.GET("/nodes/:id/compose/capabilities", h.requirePermission(auth.PermComposeView), h.composeCapabilities)
+		secured.GET("/nodes/:id/compose/projects", h.requirePermission(auth.PermComposeView), h.listComposeProjects)
+		secured.GET("/nodes/:id/compose/services", h.requirePermission(auth.PermComposeView), h.listComposeServices)
+		secured.GET("/nodes/:id/compose/logs", h.requirePermission(auth.PermComposeView), h.composeLogs)
+		secured.POST("/nodes/:id/compose/action", h.requirePermission(auth.PermComposeManage), h.runComposeAction)
+		secured.POST("/nodes/:id/compose/project/action", h.requirePermission(auth.PermComposeManage), h.runProjectAction)
+
 		// 镜像管理（镜像名可能含斜杠，删除/详情用查询参数传 imageId 以规避路由通配冲突）。
 		secured.GET("/nodes/:id/images", h.requirePermission(auth.PermImageView), h.listImages)
 		secured.GET("/nodes/:id/images/inspect", h.requirePermission(auth.PermImageView), h.inspectImage)

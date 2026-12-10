@@ -20,6 +20,7 @@ import (
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/event"
 	"github.com/kouleen/dock-hive/internal/metrics"
+	"github.com/kouleen/dock-hive/internal/metricstore"
 	"github.com/kouleen/dock-hive/internal/monitor"
 	"github.com/kouleen/dock-hive/internal/sampler"
 	"github.com/kouleen/dock-hive/internal/service"
@@ -59,13 +60,23 @@ func main() {
 	// 仅内存态（重启清空）；告警规则与事件另落 SQLite，二者构成混合存储。
 	historyEngine := metrics.New(metrics.CapacityFor(cfg.MetricsHistoryWindow, cfg.SampleInterval))
 
+	// 指标温数据层：节点级原始点攒批落 SQLite（默认保留 24h），定时淘汰过期行；
+	// 与内存环形缓冲并列，采样器同时写两者，历史查询先查库回填再由环形缓冲续接。
+	metricStore := metricstore.New(st.DB, cfg.MetricsRetention, cfg.MetricsFlushInterval)
+
 	// 后台资源采样器：定时采样在线节点 → 内存缓存 → SSE 广播，替代前端 stats 轮询。
 	smp := sampler.New(cfg, st, svc, broker)
 	smp.SetHistoryEngine(historyEngine)
+	smp.SetMetricStore(metricStore, metricStore)
 	svc.SetSnapshotProvider(smp)
 	svc.SetHistoryProvider(smp)
 	bg.Add(1)
 	go func() { defer bg.Done(); smp.Run(rootCtx) }()
+
+	// 刷盘/淘汰循环独立于采样循环；退出时 Run 内部做最后一次刷盘，
+	// bg.Wait 保证其返回后才关闭 SQLite，杜绝关闭后写库的竞争。
+	bg.Add(1)
+	go func() { defer bg.Done(); metricStore.Run(rootCtx) }()
 
 	// 告警评估引擎：单 goroutine 顺序消费事件总线，状态机内存态随进程存活，
 	// 启动时以库内未 resolve 的 firing 事件重建基准；Sink 负责落库、SSE 与三通道通知。

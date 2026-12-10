@@ -16,6 +16,7 @@ import { auditView } from './views/audit.js';
 import { usersView } from './views/users.js';
 import { networksView } from './views/networks.js';
 import { volumesView } from './views/volumes.js';
+import { composeView } from './views/compose.js';
 
 // perm 为路由所需权限点，与后端 requirePermission 使用同一字符串契约。
 const routes = [
@@ -25,11 +26,12 @@ const routes = [
   { path: '/images', title: '镜像管理', view: imagesView, perm: 'image:view' },
   { path: '/networks', title: '网络管理', view: networksView, perm: 'network:view' },
   { path: '/volumes', title: '数据卷', view: volumesView, perm: 'volume:view' },
+  { path: '/compose', title: 'Compose 编排', view: composeView, perm: 'compose:view' },
   { path: '/audit', title: '操作审计', view: auditView, perm: 'audit:view' },
   { path: '/users', title: '用户与权限', view: usersView, perm: 'user:manage' },
 ];
 
-const navIcons = { '/nodes': '🖥', '/monitor': '📈', '/containers': '📦', '/images': '💿', '/networks': '🌐', '/volumes': '🗄', '/audit': '🧾', '/users': '👥' };
+const navIcons = { '/nodes': '🖥', '/monitor': '📈', '/containers': '📦', '/images': '💿', '/networks': '🌐', '/volumes': '🗄', '/compose': '🧩', '/audit': '🧾', '/users': '👥' };
 let activeCleanup = null;
 let loginCleanup = null;
 let sseConn = null;
