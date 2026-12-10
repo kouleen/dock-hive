@@ -35,8 +35,11 @@ type NodeSample struct {
 
 // SampleNode 对单个节点做一次完整采样，复用同一批容器 stats 同时算出节点汇总，
 // 避免节点卡片与容器表格分别触发 StatsBatch 造成双倍 SSH 往返。
-// 整轮受 StatsTimeout 约束；容器批次、Docker 磁盘占用、主机指标三条支路并发执行、
-// 各自失败互不阻断（部分结果容忍），任何一路异常都不会拖垮其余指标。
+// 整轮受 StatsTimeout 约束。主机指标（仅 SSH 节点）必须先于 Docker API 批次单独采集：
+// 主机 CPU 是 300ms 窗口的差分占比，若与 StatsBatch 并发，窗口会精确覆盖面板自身经
+// SSH 隧道发起的 stats 风暴（sshd/dockerd/frpc 突发占用），每轮都测到「自己造成的负载」，
+// 形成数十个百分点的系统性正偏差。先采集让测量窗口落在静默期；容器批次与磁盘占用随后
+// 并发执行，各路失败互不阻断（部分结果容忍），任何一路异常都不会拖垮其余指标。
 func (s *Service) SampleNode(ctx context.Context, n *model.Node) (*NodeSample, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.StatsTimeout)
 	defer cancel()
@@ -63,6 +66,17 @@ func (s *Service) SampleNode(ctx context.Context, n *model.Node) (*NodeSample, e
 
 		host *dockclient.HostStats
 	)
+
+	// 支路零（仅 SSH 节点）：宿主机指标最先、单独采集。
+	// 此时 StatsBatch 与 DiskUsage 尚未发起，300ms CPU 窗口落在主机静默期，
+	// 测到的是节点真实业务负载，而非面板采样动作本身诱发的 sshd/dockerd 突发。
+	// 采集失败仅令 Host 保持 nil（前端回退 Docker 口径），不阻断后续支路。
+	if n.Mode == model.NodeModeSSH {
+		hs, err := hoststats.Collect(ctx, s.manager, n)
+		if err == nil && hs != nil {
+			host = toHostStats(hs)
+		}
+	}
 
 	// 支路一：限并发容器采样。失败按空批次处理，节点仍可返回主机维度信息。
 	wg.Add(1)
@@ -97,20 +111,6 @@ func (s *Service) SampleNode(ctx context.Context, n *model.Node) (*NodeSample, e
 		}
 		dockerDataUsage = total
 	}()
-
-	// 支路三：宿主机真实指标，仅 SSH 节点具备主机命令通道；
-	// 其他模式直接跳过，Host 保持 nil，前端回退 Docker 口径。
-	if n.Mode == model.NodeModeSSH {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			hs, err := hoststats.Collect(ctx, s.manager, n)
-			if err != nil || hs == nil {
-				return
-			}
-			host = toHostStats(hs)
-		}()
-	}
 	wg.Wait()
 
 	nodeStats := &dockclient.NodeStats{
