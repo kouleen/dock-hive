@@ -68,6 +68,7 @@ async function load() {
                   ${hasPermission('container:manage') ? `<button class="btn btn-sm" data-act="run" data-id="${encodeURIComponent(img.id)}">创建容器</button>` : ''}
                   <button class="btn btn-sm" data-act="detail" data-id="${encodeURIComponent(img.id)}">详情</button>
                   ${hasPermission('image:manage') && !img.dangling ? `<button class="btn btn-sm" data-act="update" data-id="${encodeURIComponent(img.id)}">更新</button>` : ''}
+                  ${hasPermission('image:manage') && !img.dangling ? `<button class="btn btn-sm" data-act="push" data-id="${encodeURIComponent(img.id)}">推送</button>` : ''}
                   ${hasPermission('image:manage') ? `<button class="btn btn-sm btn-danger" data-act="remove" data-id="${encodeURIComponent(img.id)}">删除</button>` : ''}
                 </div>
               </td>
@@ -80,6 +81,7 @@ async function load() {
         if (btn.dataset.act === 'detail') return openImageDetail(node, target);
         if (btn.dataset.act === 'run') return runFromImage(node, target);
         if (btn.dataset.act === 'update') return updateImage(node, target);
+        if (btn.dataset.act === 'push') return openPush(node, target);
         removeImage(btn.dataset.id, target);
       };
     });
@@ -251,6 +253,86 @@ function openPull() {
     } finally {
       abortCtrl = null;
       pullBtn.disabled = false;
+      cancelBtn.textContent = '关闭';
+    }
+  };
+}
+
+// openPush 推送本地镜像到仓库：引用可在多 tag 间选择，凭据仅本次请求使用、面板不落库。
+function openPush(node, img) {
+  const refs = (img.repo_tags || []).filter((t) => t && t !== '<none>:<none>');
+  if (!refs.length) {
+    toast('悬空镜像没有可推送的仓库标签，无法推送', 'error', 5000);
+    return;
+  }
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <label class="field"><span>推送引用<span class="hint">多标签镜像可选择具体引用；引用需包含目标仓库地址</span></span>
+      ${refs.length > 1
+        ? `<select id="pushRef" class="mono">${refs.map((r) => `<option value="${escapeHTML(r)}">${escapeHTML(r)}</option>`).join('')}</select>`
+        : `<input id="pushRef" class="mono" value="${escapeHTML(refs[0])}" readonly/>`}
+    </label>
+    <label class="field"><span>仓库地址<span class="hint">Docker Hub 可留空，私有仓库填 registry.example.com</span></span>
+      <input id="pushRegistry" class="mono" placeholder="registry.example.com" autocomplete="off"/></label>
+    <label class="field"><span>用户名</span>
+      <input id="pushUsername" autocomplete="off" placeholder="Docker Hub 用户名或仓库账号"/></label>
+    <label class="field"><span>密码 / 令牌<span class="hint">仅用于本次推送请求，面板不会保存</span></span>
+      <input id="pushPassword" type="password" autocomplete="new-password" placeholder="密码或访问令牌"/></label>
+    <div id="pushProgress" style="max-height:38vh;overflow:auto;margin-top:8px"></div>`;
+  const footer = document.createElement('div');
+  footer.style.display = 'flex';
+  footer.style.gap = '10px';
+  footer.innerHTML = `
+    <button class="btn" data-act="cancel">关闭</button>
+    <button class="btn btn-primary" data-act="push">开始推送</button>`;
+
+  let abortCtrl = null;
+  const modal = openModal({
+    title: '推送镜像',
+    body,
+    footer,
+    onClose: () => abortCtrl?.abort(),
+  });
+  const progress = body.querySelector('#pushProgress');
+  const cancelBtn = footer.querySelector('[data-act=cancel]');
+  const pushBtn = footer.querySelector('[data-act=push]');
+  const renderMsg = createProgressRenderer(progress);
+
+  cancelBtn.onclick = () => {
+    if (abortCtrl) abortCtrl.abort();
+    else modal.close();
+  };
+
+  pushBtn.onclick = async () => {
+    const reference = body.querySelector('#pushRef').value.trim();
+    const username = body.querySelector('#pushUsername').value.trim();
+    if (!reference) return toast('请选择推送引用', 'error');
+    if (!username) return toast('请输入仓库用户名；匿名仓库请先 docker login 或改用其他方式', 'error');
+    abortCtrl = new AbortController();
+    pushBtn.disabled = true;
+    cancelBtn.textContent = '取消推送';
+    progress.innerHTML = '';
+    renderMsg({ status: '开始推送 ' + reference + ' …' });
+    try {
+      await streamImageAction(node.id, 'push', {
+        reference,
+        registry: body.querySelector('#pushRegistry').value.trim(),
+        username,
+        password: body.querySelector('#pushPassword').value,
+      }, renderMsg, abortCtrl.signal);
+      renderMsg({ status: '✓ 推送完成' });
+      toast('镜像推送成功', 'success');
+      modal.close();
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        renderMsg({ status: '已取消推送' });
+      } else {
+        renderMsg({ status: '✗ ' + err.message });
+        toast(err.message, 'error', 5000);
+      }
+    } finally {
+      abortCtrl = null;
+      pushBtn.disabled = false;
       cancelBtn.textContent = '关闭';
     }
   };

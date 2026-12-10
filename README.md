@@ -11,7 +11,7 @@
 ## 一、核心特性
 
 - **多节点纳管**：一台面板统一管理多台 Docker 主机，支持 4 种接入方式（unix socket / 明文 TCP / TLS / SSH 隧道），复用同一套 Docker SDK。
-- **资源管理**：容器（生命周期、创建/克隆/从镜像生成、日志流）、镜像（拉取/更新/详情/清理/删除）、网络（创建/删除/连接/断开/详情，支持 IPv6 双栈与自定义 ULA 子网）、数据卷（创建/删除/详情）。
+- **资源管理**：容器（生命周期、创建/克隆/从镜像生成、日志流）、镜像（拉取/更新/详情/清理/删除、Dockerfile 构建与仓库推送）、网络（创建/删除/连接/断开/详情，支持 IPv6 双栈与自定义 ULA 子网）、数据卷（创建/删除/详情）。
 - **Compose 编排**：按容器 `com.docker.compose.project` 标签自动聚合项目与服务（四种接入模式通用）；SSH 节点经主机 shell 执行 `docker compose` V2（回退 V1）完成 `up -d`/`down`/`pull`/`config`，支持可选 `--env-file` 加载 `.env` 做变量插值，非 SSH 节点支持项目级启动/停止/重启与聚合日志，编排按钮按节点能力置灰。SSH 节点另支持面板内 YAML 编辑：远端文件加载、在线编辑后经 SSH 安全写回（自动备份 + 临时文件原子替换 + 回读校验），无需 SFTP 服务端；并提供「新建编排项目」向导——指定节点目录、加载该目录下文件、选择/新建 compose 文件与可选 `.env` 后直接进入编排。
 - **账号与权限（RBAC）**：邮箱注册（SMTP 验证码）、登录会话、16 个权限点、3 个内置角色、自定义角色、用户/角色两级节点授权、节点级资源隔离。
 - **操作审计**：所有变更类操作落库并经 SSE 实时推送，记录操作人（Actor）、节点、资源、结果与错误信息；只读查询不记录。
@@ -43,7 +43,7 @@
 | `internal/api` | Gin 路由、鉴权中间件、各资源 handler、SSE 流处理器与统一响应封装。 |
 | `web` | `embed.go` 用 `//go:embed all:static` 把前端打进二进制；`static/` 下为 html/css/js。 |
 
-数据库表（`AutoMigrate` 自动创建）：`nodes`、`audit_logs`、`roles`、`users`、`role_nodes`、`user_nodes`、`alert_rules`、`alert_events`、`metric_points`。
+数据库表（`AutoMigrate` 自动创建）：`nodes`、`audit_logs`、`roles`、`users`、`role_nodes`、`user_nodes`、`alert_rules`、`alert_events`、`metric_points`、`build_records`。
 
 ---
 
@@ -187,6 +187,16 @@ go build -o dock-hive ./main.go
 - **更新镜像（`UpdateImage`）**：按镜像原有 tag 引用重新拉取，更新前后各做一次 `ImageInspect` 并对比镜像 ID——ID 不变即远端无新版本（`already_latest=true`，对应 Docker 的 *Image is up to date*），ID 变化则标签已指向新镜像（`changed=true`），结果与短 ID 一并经 SSE done 帧回前端区分展示。拉取内核 `streamImagePull` 与普通拉取共用、不重复记审计，更新单独写 `image.update` 审计（含 `changed/old/new`）。引用校验为纯函数 `validateUpdateReference`：空引用、悬空占位标签 `<none>:<none>`、digest 锚定引用（`repo@sha256:...`，内容不可变无更新语义）一律拒绝。
 - **更新的语义边界（如实告知，不代用户做危险动作）**：重新拉取只会把 tag 移到新镜像，旧镜像变为悬空 `<none>` 但**不会自动删除**；正在运行的容器仍持有旧镜像，**必须重建容器才会切换新版本**，面板确认弹窗与结果弹窗均明示该约束，不提供「更新并强制重建容器」的一键动作。
 
+### 镜像构建与推送（`internal/service/image_build.go`、`internal/dockclient/manager.go`、`internal/api/image_build_handler.go`）
+
+- **双构建上下文来源**：
+  - **远端目录（仅 SSH 节点）**：面板经 SSH 在节点上执行 `tar -C <目录> -cf - .`，由新增的 `RunCommandStream` 原语拿到 `io.ReadCloser` 流式管道，**不落临时文件**直喂 Docker SDK `ImageBuild`；路径复用 Compose 同一套 `validateComposePath` 安全校验（拒绝越界与相对路径），命令参数经 `shellQuote` 转义。非 SSH 节点走该模式会在 service 层被明确拒绝。
+  - **本地上传（四种接入模式通用）**：浏览器 multipart 上传上下文文件，handler 用 `http.MaxBytesReader` 限制 50 MiB（`service.MaxUploadContextBytes`），service 用标准库 `archive/tar` 在内存打包（文件数上限 2000），纯函数 `safeContextPath` 归一化路径并拒绝绝对路径与 `..` 穿越；支持内联 Dockerfile 文本覆盖上下文中的同名条目。
+- **构建参数与标签**：标签经纯函数 `normalizeBuildTags` 去空白/去重/校验（上限 16 个），`validateImageReference` 拒绝空引用与 `<none>:<none>`；`--build-arg` 转换为 SDK 要求的 `map[string]*string`（保留 nil 指针语义），另支持 `--no-cache`、强制拉取基础镜像、`--platform`。
+- **SSE 实时流**：构建/推送均为 POST + SSE，帧协议与镜像拉取一致（`event: progress/done/error`）；`parseBuildStream` 逐行解析经典 builder 的 `stream/aux/errorDetail` 与 BuildKit 的 `status/id` 两类帧，非 JSON 行原样入日志；日志在 service 侧用 `logAccumulator` 有界累积（默认 256 KiB，超限置截断标记），前端日志区限 2000 行防止 DOM 膨胀。`RunCommandStream` 的 `cmdStream` 用 `sync.Once` 保证 `Close` 幂等，并由 context 看门狗在请求取消时关闭 SSH session，防 goroutine 泄漏。
+- **仓库推送与凭据安全**：`PushImage` 按 Docker API 契约把 `{username,password,serveraddress}` 编码为 base64 注册中心鉴权头；**凭据每次弹窗手输、仅在请求内存活，不入库不入日志**。构建成功可在同一弹窗接续推送（携带 `build_id` 回写记录），镜像页也提供独立推送入口。
+- **构建历史（`build_records` 表）**：构建开始即落 `building` 记录，成功/失败都回写状态、日志、错误信息与耗时，失败同样保留历史；支持分页查询（信封 `{total,page,page_size,items}`）、状态过滤、节点作用域隔离、详情查看与日志下载、删除（仅删面板记录，不删节点镜像）。审计复用 `image` 资源类型，action 为 `image.build`/`image.push`，**零新增权限点**：构建/推送/文件读写/删记录挂 `image:manage`，历史查看挂 `image:view`。
+
 ### 网络（`internal/service/network.go`）
 
 - 列表聚合每个网络的接入容器数；详情返回子网与接入容器清单。
@@ -261,7 +271,7 @@ go build -o dock-hive ./main.go
 | `chart.js` | 零依赖内联 SVG 折线/面积图：自适应 viewBox、阈值虚线、null 点断线不伪造零值。 |
 | `ui.js` | `openModal`/`confirmDialog`/`toast`、`escapeHTML`、时间与字节格式化。 |
 | `app.js` | hash 路由表，每条路由带 `perm` 字段，`visibleRoutes` 按权限过滤导航与手敲 URL；顶栏铃铛按 `monitor:view` gating。 |
-| `views/` | `login`、`nodes`、`containers`、`container-form`、`images`、`networks`、`volumes`、`compose`、`audit`、`users` 各页面；`monitor`（实时监控/告警中心/告警规则三 Tab）、`alerts`（告警事件列表与规则管理表单）。 |
+| `views/` | `login`、`nodes`、`containers`、`container-form`、`images`、`builds`（Dockerfile 构建：双上下文来源、构建参数、推送凭据、实时日志与历史回看）、`networks`、`volumes`、`compose`、`audit`、`users` 各页面；`monitor`（实时监控/告警中心/告警规则三 Tab）、`alerts`（告警事件列表与规则管理表单）。 |
 
 约定：视图模块导出 `{ async render(el){ ...; return cleanupFn } }`；所有用户数据经 `textContent`/`escapeHTML` 渲染，不用未转义的 `innerHTML` 拼接，杜绝 XSS；禁用原生 `alert`。
 
@@ -277,7 +287,8 @@ go build -o dock-hive ./main.go
 - 网络：`/nodes/:id/networks` GET/POST/DELETE + `inspect`/`connect`/`disconnect`。
 - 数据卷：`/nodes/:id/volumes` GET/POST/DELETE + `inspect`。
 - Compose（查看挂 `compose:view`，动作挂 `compose:manage`）：`GET /nodes/:id/compose/capabilities|projects|services|file|dir`（`dir` 经 SSH 列举目录一层条目，供新建向导选文件）、`GET /nodes/:id/compose/logs`（`follow=1` 返回 SSE 帧 `{service,stream,line}`；`follow=0` 返回结构化 `lines`，支持 `tail/timestamps/since/until`，`download=1` 导出按服务分节文本）；`POST /nodes/:id/compose/file`（SSH YAML 读写：加载/安全写回）、`POST /nodes/:id/compose/action`（SSH CLI：up/down/pull/config，body 可选 `env_file` 映射 `--env-file`）、`POST /nodes/:id/compose/project/action`（SDK 项目级：start/stop/restart）。
-- 镜像：`/nodes/:id/images` GET/DELETE + `inspect`/`pull`/`update`（SSE 进度流，done 帧携带 changed 与前后短 ID）/`prune`。
+- 镜像：`/nodes/:id/images` GET/DELETE + `inspect`/`pull`/`update`（SSE 进度流，done 帧携带 changed 与前后短 ID）/`prune`/`push`（SSE 推送流，body 含 reference 与仅请求内存活的 registry 凭据）/`build`（SSE 构建流：JSON 远端目录形态或 multipart 上传形态）+ `build/dir`/`build/file`（SSH 目录浏览与 Dockerfile 读写，`image:manage`）。
+- 构建历史：`GET /builds`（`image:view`，分页信封 `{total,page,page_size,items}`，支持 `status` 过滤与节点作用域强制过滤）、`GET /builds/:id`（详情，含完整日志）、`DELETE /builds/:id`（`image:manage`，仅删记录不删镜像）。
 - 监控（`monitor:view`）：`GET /nodes/:id/metrics/history`（SQLite 温数据回填 + 环形缓冲快照合并，响应结构不变）。
 - 告警：`GET /alerts`（事件分页，`?page&page_size&status&severity`，`monitor:view`）；`/alerts/rules` GET（`monitor:view`）/POST（`monitor:manage`），`/alerts/rules/:id` PUT/DELETE 与 POST `/alerts/rules/:id/toggle`（均 `monitor:manage`）。
 - 审计：`GET /audit`。

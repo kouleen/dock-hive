@@ -769,6 +769,37 @@ body.auth-screen .content { padding: 0; }
 .result-status.ok { background: var(--green-weak); color: var(--green); }
 .result-status.fail { background: var(--red-weak); color: var(--red); }
 
+/* 镜像构建：上下文来源分段开关、目录浏览、上传文件清单、参数行与内联选项。 */
+.seg {
+  display: inline-flex; gap: 4px; padding: 4px; margin-bottom: 16px;
+  background: var(--gray-weak); border-radius: var(--radius-sm);
+}
+.seg-btn {
+  border: 0; background: transparent; padding: 7px 18px; border-radius: 6px;
+  font-size: 13px; color: var(--text-2); cursor: pointer; transition: all .15s;
+}
+.seg-btn.active { background: var(--card); color: var(--primary); font-weight: 600; box-shadow: 0 1px 3px rgba(15, 23, 42, .12); }
+.seg-btn:disabled { color: var(--muted); cursor: not-allowed; }
+.dir-browser {
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  max-height: 30vh; overflow: auto; background: var(--card); margin-bottom: 14px;
+}
+.dir-browser .wz-path { padding: 8px 12px; font-size: 12px; border-bottom: 1px solid var(--border); word-break: break-all; }
+.dir-browser .wz-entry { border-bottom: 1px solid var(--border); }
+.dir-browser .wz-file { font-weight: 400; color: var(--text-2); }
+.file-list {
+  border: 1px solid var(--border); border-radius: var(--radius-sm);
+  max-height: 26vh; overflow: auto; background: var(--card); margin-top: 8px;
+}
+.file-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 12px; border-bottom: 1px solid var(--border); font-size: 12.5px;
+}
+.file-row:last-child { border-bottom: none; }
+.file-list.muted { padding: 10px 12px; font-size: 12.5px; }
+.arg-row { margin-bottom: 8px; }
+.form-inline-row { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; margin-bottom: 14px; }
+
 @media (max-width: 860px) {
   .compose-tip { margin: 10px 12px 0; }
   .log-pre { max-height: 56vh; }
@@ -777,6 +808,9 @@ body.auth-screen .content { padding: 0; }
   .yaml-editor { min-height: 52vh; }
   .wz-entries { max-height: 40vh; }
   .wz-entry { padding: 11px 12px; }
+  .dir-browser { max-height: 42vh; }
+  .seg { display: flex; }
+  .seg-btn { flex: 1 1 auto; }
   /* 向导底部动作在窄屏纵向铺满，避免三个按钮挤在一行。 */
   .modal-footer-actions { flex-wrap: wrap; }
   .modal-footer-actions .btn { flex: 1 1 100%; }

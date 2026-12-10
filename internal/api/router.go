@@ -125,6 +125,17 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		secured.DELETE("/nodes/:id/images", h.requirePermission(auth.PermImageManage), h.removeImage)
 		secured.POST("/nodes/:id/images/prune", h.requirePermission(auth.PermImageManage), h.pruneImages)
 
+		// 镜像构建：构建/推送/远端 Dockerfile 读写挂 image:manage，历史查看挂 image:view；
+		// build 同时支持 JSON（SSH 远端目录）与 multipart（本地上传）两种上下文形态。
+		secured.POST("/nodes/:id/images/build", h.requirePermission(auth.PermImageManage), h.buildImage)
+		secured.POST("/nodes/:id/images/push", h.requirePermission(auth.PermImageManage), h.pushImage)
+		secured.GET("/nodes/:id/images/build/dir", h.requirePermission(auth.PermImageManage), h.listBuildDir)
+		secured.GET("/nodes/:id/images/build/file", h.requirePermission(auth.PermImageManage), h.getBuildFile)
+		secured.POST("/nodes/:id/images/build/file", h.requirePermission(auth.PermImageManage), h.saveBuildFile)
+		secured.GET("/builds", h.requirePermission(auth.PermImageView), h.listBuilds)
+		secured.GET("/builds/:id", h.requirePermission(auth.PermImageView), h.getBuild)
+		secured.DELETE("/builds/:id", h.requirePermission(auth.PermImageManage), h.deleteBuild)
+
 		// 审计日志。
 		secured.GET("/audit", h.requirePermission(auth.PermAuditView), h.listAudit)
 

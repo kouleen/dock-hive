@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -109,6 +110,72 @@ func (m *Manager) RunCommandContext(ctx context.Context, n *model.Node, cmd stri
 		return stdout.String(), fmt.Errorf("命令 %q 执行失败: %v %s", cmd, runErr, stderr.String())
 	}
 	return stdout.String(), nil
+}
+
+// cmdStream 包装一条流式 SSH 会话：Read 直接读远端 stdout，Close 关闭 session 并等待 Wait 收尾，
+// 回收 SSH channel；waitErr 保留命令退出错误（如 tar 目录不存在），供调用方在流结束后判断。
+type cmdStream struct {
+	pipe    io.Reader
+	session *ssh.Session
+	done    chan struct{}
+	once    sync.Once
+	waitErr error
+}
+
+func (s *cmdStream) Read(p []byte) (int, error) { return s.pipe.Read(p) }
+
+// Close 幂等关闭底层 session 并阻塞到 Wait goroutine 退出，返回命令本身的退出错误（可能为 nil）。
+func (s *cmdStream) Close() error {
+	s.once.Do(func() {
+		_ = s.session.Close()
+		<-s.done
+	})
+	return s.waitErr
+}
+
+// RunCommandStream 在 SSH 节点执行命令并把 stdout 作为流返回，适用于 tar 等大输出场景：
+// 输出不经过面板内存全量缓冲，可直接管道喂给 Docker API（如 ImageBuild 的构建上下文）。
+// 调用方必须 Close 返回的读端以释放 SSH channel；ctx 取消时看门狗主动关闭 session，
+// 阻塞中的 Read 立即返回错误，不会泄漏 goroutine。
+func (m *Manager) RunCommandStream(ctx context.Context, n *model.Node, cmd string) (io.ReadCloser, error) {
+	sshClient, err := m.SSHClient(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+	session, err := sshClient.NewSession()
+	if err != nil {
+		return nil, fmt.Errorf("创建 SSH 会话失败: %w", err)
+	}
+
+	stderr := &bytes.Buffer{}
+	session.Stderr = stderr
+	pipe, err := session.StdoutPipe()
+	if err != nil {
+		_ = session.Close()
+		return nil, fmt.Errorf("创建 stdout 管道失败: %w", err)
+	}
+	if err := session.Start(cmd); err != nil {
+		_ = session.Close()
+		return nil, fmt.Errorf("启动命令 %q 失败: %w", cmd, err)
+	}
+
+	stream := &cmdStream{pipe: pipe, session: session, done: make(chan struct{})}
+	go func() {
+		stream.waitErr = session.Wait()
+		if stream.waitErr != nil && stderr.Len() > 0 {
+			stream.waitErr = fmt.Errorf("命令 %q 执行失败: %v %s", cmd, stream.waitErr, stderr.String())
+		}
+		close(stream.done)
+	}()
+	// ctx 看门狗：与 RunCommandContext 同构，正常关闭后经 done 自行退出。
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = session.Close()
+		case <-stream.done:
+		}
+	}()
+	return stream, nil
 }
 
 // Invalidate 丢弃缓存客户端并关闭底层连接，节点配置变更或连续心跳失败后调用。

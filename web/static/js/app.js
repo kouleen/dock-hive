@@ -12,6 +12,7 @@ import { nodesView } from './views/nodes.js';
 import { monitorView } from './views/monitor.js';
 import { containersView } from './views/containers.js';
 import { imagesView } from './views/images.js';
+import { buildsView } from './views/builds.js';
 import { auditView } from './views/audit.js';
 import { usersView } from './views/users.js';
 import { networksView } from './views/networks.js';
@@ -24,6 +25,7 @@ const routes = [
   { path: '/monitor', title: '监控告警', view: monitorView, perm: 'monitor:view' },
   { path: '/containers', title: '容器管理', view: containersView, perm: 'container:view' },
   { path: '/images', title: '镜像管理', view: imagesView, perm: 'image:view' },
+  { path: '/builds', title: '镜像构建', view: buildsView, perm: 'image:view' },
   { path: '/networks', title: '网络管理', view: networksView, perm: 'network:view' },
   { path: '/volumes', title: '数据卷', view: volumesView, perm: 'volume:view' },
   { path: '/compose', title: 'Compose 编排', view: composeView, perm: 'compose:view' },
@@ -31,7 +33,7 @@ const routes = [
   { path: '/users', title: '用户与权限', view: usersView, perm: 'user:manage' },
 ];
 
-const navIcons = { '/nodes': '🖥', '/monitor': '📈', '/containers': '📦', '/images': '💿', '/networks': '🌐', '/volumes': '🗄', '/compose': '🧩', '/audit': '🧾', '/users': '👥' };
+const navIcons = { '/nodes': '🖥', '/monitor': '📈', '/containers': '📦', '/images': '💿', '/builds': '🔨', '/networks': '🌐', '/volumes': '🗄', '/compose': '🧩', '/audit': '🧾', '/users': '👥' };
 let activeCleanup = null;
 let loginCleanup = null;
 let sseConn = null;
