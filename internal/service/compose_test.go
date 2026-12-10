@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -284,5 +285,188 @@ func TestTruncateID(t *testing.T) {
 	}
 	if got := truncateID("short"); got != "short" {
 		t.Fatalf("短串应原样返回，got=%s", got)
+	}
+}
+
+// TestBuildComposeCommandEnvFile 可选 --env-file：留空不出现该选项；
+// 非空时作为顶层选项放在 action 之前，且同样强制绝对路径 + 单引号转义。
+func TestBuildComposeCommandEnvFile(t *testing.T) {
+	t.Run("未提供 env 文件时不出现选项", func(t *testing.T) {
+		cmd, err := buildComposeCommand("docker compose", ComposeActionInput{
+			Action: "up", Files: []string{"/a/compose.yml"},
+		})
+		if err != nil {
+			t.Fatalf("构造失败: %v", err)
+		}
+		if strings.Contains(cmd, "env-file") {
+			t.Fatalf("EnvFile 留空时命令不应包含 --env-file: %s", cmd)
+		}
+	})
+
+	t.Run("提供 env 文件时位于 action 之前", func(t *testing.T) {
+		cmd, err := buildComposeCommand("docker compose", ComposeActionInput{
+			Action:  "config",
+			Files:   []string{"/a/compose.yml"},
+			EnvFile: "/a/.env",
+		})
+		if err != nil {
+			t.Fatalf("构造失败: %v", err)
+		}
+		want := "docker compose -f '/a/compose.yml' --env-file '/a/.env' config"
+		if cmd != want {
+			t.Fatalf("cmd=%q，期望 %q", cmd, want)
+		}
+		// --env-file 必须在 action（config）之前，符合 compose 顶层选项位置约定。
+		if strings.Index(cmd, "--env-file") > strings.Index(cmd, " config") {
+			t.Fatalf("--env-file 应位于 action 之前: %s", cmd)
+		}
+	})
+
+	t.Run("env 空白字符串等价于未提供", func(t *testing.T) {
+		cmd, err := buildComposeCommand("docker compose", ComposeActionInput{
+			Action: "up", Files: []string{"/a/compose.yml"}, EnvFile: "   ",
+		})
+		if err != nil {
+			t.Fatalf("构造失败: %v", err)
+		}
+		if strings.Contains(cmd, "env-file") {
+			t.Fatalf("纯空白 EnvFile 应被忽略: %s", cmd)
+		}
+	})
+
+	t.Run("env 相对路径拒绝", func(t *testing.T) {
+		if _, err := buildComposeCommand("docker compose", ComposeActionInput{
+			Action: "up", Files: []string{"/a/compose.yml"}, EnvFile: ".env",
+		}); err == nil {
+			t.Fatal("env 相对路径应被拒绝")
+		}
+	})
+
+	t.Run("env 路径注入被转义", func(t *testing.T) {
+		cmd, err := buildComposeCommand("docker compose", ComposeActionInput{
+			Action: "up", Files: []string{"/a/compose.yml"}, EnvFile: "/a/.env; reboot",
+		})
+		if err != nil {
+			t.Fatalf("含元字符但绝对路径应通过并转义: %v", err)
+		}
+		if !strings.Contains(cmd, "--env-file '/a/.env; reboot'") {
+			t.Fatalf("env 路径未被单引号包裹: %s", cmd)
+		}
+	})
+}
+
+// TestTailOrDefault 空 tail 回退默认行数，显式值（含 all）原样透传。
+func TestTailOrDefault(t *testing.T) {
+	if got := tailOrDefault(""); got != strconv.Itoa(defaultComposeLogTail) {
+		t.Fatalf("空 tail 应回退默认 %d，got=%s", defaultComposeLogTail, got)
+	}
+	if got := tailOrDefault("   "); got != strconv.Itoa(defaultComposeLogTail) {
+		t.Fatalf("空白 tail 应回退默认，got=%s", got)
+	}
+	if got := tailOrDefault("50"); got != "50" {
+		t.Fatalf("显式 tail 应原样透传，got=%s", got)
+	}
+	if got := tailOrDefault("all"); got != "all" {
+		t.Fatalf("all 应原样透传，got=%s", got)
+	}
+}
+
+// TestSplitLogLines 去尾部多余换行、保留中间空行、空输入返回 nil。
+func TestSplitLogLines(t *testing.T) {
+	if got := splitLogLines([]byte("")); got != nil {
+		t.Fatalf("空输入应返回 nil，got=%v", got)
+	}
+	if got := splitLogLines([]byte("\n\n")); got != nil {
+		t.Fatalf("纯换行应返回 nil，got=%v", got)
+	}
+	// 尾部所有换行被 TrimRight 去掉，只切出两个非空行。
+	got := splitLogLines([]byte("a\nb\n\n"))
+	want := []string{"a", "b"}
+	if len(got) != len(want) {
+		t.Fatalf("got=%v want=%v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("第 %d 行 got=%q want=%q", i, got[i], want[i])
+		}
+	}
+	// 中间空行必须保留（Docker 日志本身可能含空行）。
+	mid := splitLogLines([]byte("a\n\nb"))
+	if len(mid) != 3 || mid[1] != "" {
+		t.Fatalf("中间空行应保留，got=%v", mid)
+	}
+}
+
+// TestRenderComposeLogSections 按服务分节：连续同服务不重复出头，交错输入在切换时出头。
+func TestRenderComposeLogSections(t *testing.T) {
+	lines := []ComposeLogLine{
+		{Service: "web", Stream: "stdout", Line: "web-1"},
+		{Service: "web", Stream: "stderr", Line: "web-2"},
+		{Service: "db", Stream: "stdout", Line: "db-1"},
+		{Service: "web", Stream: "stdout", Line: "web-3"},
+	}
+	got := RenderComposeLogSections(lines)
+	// 切换服务时先输出一个空行做视觉分隔，再输出新分节头。
+	want := "===== web =====\nweb-1\nweb-2\n\n===== db =====\ndb-1\n\n===== web =====\nweb-3"
+	if got != want {
+		t.Fatalf("分节结果不匹配:\ngot=%q\nwant=%q", got, want)
+	}
+	if RenderComposeLogSections(nil) != "" {
+		t.Fatal("空输入应返回空串")
+	}
+}
+
+// TestSafeLogName 保留安全字符、替换危险字符（含路径分隔符），空/纯符号回退 compose。
+func TestSafeLogName(t *testing.T) {
+	cases := map[string]string{
+		"frp":              "frp",
+		"my_app-1.2":       "my_app-1.2",
+		"a/b c":            "a-b-c",
+		"../../etc/passwd": "etc-passwd", // 点号合法保留，但首部的 . / - 被 Trim 裁掉，杜绝目录穿越形态
+		"":                 "compose",
+		"///":              "compose",
+	}
+	for in, want := range cases {
+		if got := SafeLogName(in); got != want {
+			t.Fatalf("SafeLogName(%q)=%q，want %q", in, got, want)
+		}
+	}
+}
+
+// TestComposeLineSplitter 模拟分包到达：跨 Write 的半行应在补全换行后才输出，
+// 末尾无换行的残余由 FlushRemainder 输出，且每行带正确的 service/stream 标签。
+func TestComposeLineSplitter(t *testing.T) {
+	var got []ComposeLogLine
+	w := &composeLineSplitter{
+		service: "web",
+		stream:  "stderr",
+		emit:    func(l ComposeLogLine) { got = append(got, l) },
+	}
+	// 第一次写入半行，不应产生输出。
+	if _, err := w.Write([]byte("partial")); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("半行不应触发输出，got=%v", got)
+	}
+	// 补全第一行并带入第二行的一半。
+	if _, err := w.Write([]byte("-line1\nline2-begin")); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Line != "partial-line1" {
+		t.Fatalf("应只输出完整第一行，got=%v", got)
+	}
+	if got[0].Service != "web" || got[0].Stream != "stderr" {
+		t.Fatalf("服务/流标签错误: %+v", got[0])
+	}
+	// 残余行（无换行）经 FlushRemainder 输出。
+	w.FlushRemainder()
+	if len(got) != 2 || got[1].Line != "line2-begin" {
+		t.Fatalf("FlushRemainder 应输出残余行，got=%v", got)
+	}
+	// 已无残余时再次 Flush 不应重复输出。
+	w.FlushRemainder()
+	if len(got) != 2 {
+		t.Fatalf("空残余不应再输出，got=%v", got)
 	}
 }

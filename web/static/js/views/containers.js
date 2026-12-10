@@ -15,8 +15,9 @@ let keyword = '';
 let showAll = true;
 
 // stripAnsi 去除终端 ANSI 转义序列（颜色/光标控制等），避免日志里出现 [0m、[1;34m 之类的裸码。
+// 导出供 compose 项目日志复用，保证两类日志的终端码清理口径唯一。
 const ANSI_PATTERN = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-function stripAnsi(text) {
+export function stripAnsi(text) {
   return text.replace(ANSI_PATTERN, '');
 }
 
@@ -31,7 +32,8 @@ const MAX_LOG_LINES = 5000;
 const DOCKER_TS_PATTERN = /^(\d{4}-\d{2}-\d{2}T\S+)\s([\s\S]*)$/;
 
 // parseLogLine 拆出 Docker 注入的 RFC3339 时间戳与正文；无时间戳时 ts 返回 null。
-function parseLogLine(raw) {
+// 导出供 compose 项目日志复用，时间戳前缀规则与单容器完全一致。
+export function parseLogLine(raw) {
   const m = DOCKER_TS_PATTERN.exec(raw);
   return m ? { ts: m[1], content: m[2] } : { ts: null, content: raw };
 }
@@ -71,8 +73,12 @@ export const containersView = {
       load();
     };
     document.getElementById('btnRefresh').onclick = load;
-    document.getElementById('btnCreate').onclick = () =>
-      openCreateContainer(node, { _title: '创建容器' }, load);
+    // btnCreate 仅在 container:manage 时渲染，只读用户没有该元素，必须判空再绑定，
+    // 否则 getElementById 返回 null 直接抛 TypeError，中断整个 render 导致页面空白。
+    const btnCreate = document.getElementById('btnCreate');
+    if (btnCreate) {
+      btnCreate.onclick = () => openCreateContainer(node, { _title: '创建容器' }, load);
+    }
 
     // 指标改由后台采样器经 SSE 推送：先订阅防止种子快照与首条推送之间出现空档，
     // 再读一次内存快照即时填充；结构列表仍按需 load()，彻底移除 stats 定时轮询。

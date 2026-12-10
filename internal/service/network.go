@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 
@@ -25,6 +26,8 @@ var (
 	ErrNetworkBuiltIn = errors.New("内置网络禁止删除")
 	// ErrNetworkInUse 网络仍被容器占用，删除前必须先断开全部容器。
 	ErrNetworkInUse = errors.New("网络仍被容器占用")
+	// ErrNetworkInvalidIPv6Subnet IPv6 子网格式非法或误填了 IPv4 CIDR。
+	ErrNetworkInvalidIPv6Subnet = errors.New("IPv6 子网非法")
 )
 
 // builtInNetworkOrder 预置网络的固定展示顺序，保证默认 bridge 始终排在最前。
@@ -35,11 +38,15 @@ var builtInNetworkOrder = map[string]int{
 }
 
 // CreateNetworkInput 创建网络入参；Driver 留空默认 bridge。
+// EnableIPv6 开启双栈；IPv6Subnet 留空时由 daemon 从默认 ULA 地址池自动分配，
+// 显式传入时必须是合法 IPv6 CIDR（如 fd00:1::/64），便于多节点做 ULA 子网规划。
 type CreateNetworkInput struct {
-	Name     string            `json:"name"`
-	Driver   string            `json:"driver"`
-	Internal bool              `json:"internal"`
-	Labels   map[string]string `json:"labels"`
+	Name       string            `json:"name"`
+	Driver     string            `json:"driver"`
+	Internal   bool              `json:"internal"`
+	EnableIPv6 bool              `json:"enable_ipv6"`
+	IPv6Subnet string            `json:"ipv6_subnet"`
+	Labels     map[string]string `json:"labels"`
 }
 
 // NetworkConnectInput 容器接入网络入参；Aliases 为该端点在网络内的 DNS 别名。
@@ -102,12 +109,27 @@ func (s *Service) CreateNetwork(ctx context.Context, n *model.Node, in CreateNet
 	if err != nil {
 		return dockclient.NetworkDTO{}, err
 	}
-	resp, createErr := cli.NetworkCreate(ctx, in.Name, network.CreateOptions{
+	options := network.CreateOptions{
 		Driver:   in.Driver,
 		Internal: in.Internal,
 		Labels:   in.Labels,
-	})
-	auditDetail := fmt.Sprintf("driver=%s internal=%v", in.Driver, in.Internal)
+	}
+	if in.EnableIPv6 {
+		// SDK 字段是 *bool，必须显式取地址传 true；留空 IPAM 时 daemon 自动分配 ULA 子网，
+		// 显式子网则放进 IPAM.Config，IPv4 仍由 daemon 默认地址池自动分配，两者不冲突。
+		enabled := true
+		options.EnableIPv6 = &enabled
+		if in.IPv6Subnet != "" {
+			options.IPAM = &network.IPAM{
+				Config: []network.IPAMConfig{{Subnet: in.IPv6Subnet}},
+			}
+		}
+	}
+	resp, createErr := cli.NetworkCreate(ctx, in.Name, options)
+	auditDetail := fmt.Sprintf("driver=%s internal=%v ipv6=%v", in.Driver, in.Internal, in.EnableIPv6)
+	if in.IPv6Subnet != "" {
+		auditDetail += " ipv6_subnet=" + in.IPv6Subnet
+	}
 	if createErr != nil {
 		s.recordAudit(ctx, n.ID, n.Name, model.ResourceNetwork, in.Name, "network.create", auditDetail, createErr)
 		return dockclient.NetworkDTO{}, fmt.Errorf("创建网络 %s 失败: %w", in.Name, createErr)
@@ -218,7 +240,30 @@ func normalizeCreateNetworkInput(in CreateNetworkInput) (CreateNetworkInput, err
 	if in.Driver == "" {
 		in.Driver = "bridge"
 	}
+	in.IPv6Subnet = strings.TrimSpace(in.IPv6Subnet)
+	// 未开 IPv6 时即便误填子网也不向下传递，避免 daemon 收到无法配对的 IPAM 配置。
+	if !in.EnableIPv6 {
+		in.IPv6Subnet = ""
+	}
+	if in.IPv6Subnet != "" {
+		if err := validateIPv6Subnet(in.IPv6Subnet); err != nil {
+			return in, err
+		}
+	}
 	return in, nil
+}
+
+// validateIPv6Subnet 校验显式声明的 IPv6 子网：必须是合法 CIDR 且地址族为 IPv6。
+// 纯函数；net.ParseCIDR 对 IPv4/IPv6 都能解析，因此再用 To4()==nil 排除误填的 IPv4 段。
+func validateIPv6Subnet(subnet string) error {
+	ip, _, err := net.ParseCIDR(subnet)
+	if err != nil {
+		return fmt.Errorf("%w: %q 不是合法 CIDR（示例 fd00:1::/64）: %v", ErrNetworkInvalidIPv6Subnet, subnet, err)
+	}
+	if ip.To4() != nil {
+		return fmt.Errorf("%w: %q 是 IPv4 网段，IPv6 子网请使用 fd00::/8 等 ULA 或公网 IPv6 段", ErrNetworkInvalidIPv6Subnet, subnet)
+	}
+	return nil
 }
 
 // validateNetworkRemoval 删除前置校验（纯函数）：

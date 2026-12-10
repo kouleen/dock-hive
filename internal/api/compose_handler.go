@@ -1,8 +1,9 @@
 package api
 
 import (
+	"encoding/json"
+	"fmt"
 	"net/http"
-	"strconv"
 
 	"github.com/gin-gonic/gin"
 
@@ -46,19 +47,64 @@ func (h *Handler) listComposeServices(c *gin.Context) {
 	ok(c, services)
 }
 
-// composeLogs 聚合返回某项目各容器的尾部日志（只读，compose:view）。
+// composeLogs 项目聚合日志（只读，compose:view），与单容器日志端点同构：
+//   - follow=1：SSE 长连接，逐行推送 {service, stream, line}，后端 fan-in 项目下各服务容器；
+//   - follow=0：返回结构化 JSON {project, lines}，配合 download=1 导出按服务分节的 .log 文本。
+//
+// timestamps/since/until/tail 原样下推到每个服务容器，语义与单容器日志一致。
 func (h *Handler) composeLogs(c *gin.Context) {
 	n, loaded := h.loadNode(c)
 	if !loaded {
 		return
 	}
-	tail, _ := strconv.Atoi(c.DefaultQuery("tail", "200"))
-	text, err := h.svc.ProjectLogs(c.Request.Context(), n, c.Query("project"), tail)
-	if err != nil {
-		failErr(c, http.StatusBadGateway, err)
+	project := c.Query("project")
+	opts := service.ComposeLogOptions{
+		Follow:     c.Query("follow") == "1",
+		Tail:       c.DefaultQuery("tail", "200"),
+		Timestamps: c.Query("timestamps") == "1",
+		Since:      c.Query("since"),
+		Until:      c.Query("until"),
+	}
+
+	if !opts.Follow {
+		lines, err := h.svc.ProjectLogLines(c.Request.Context(), n, project, opts)
+		if err != nil {
+			failErr(c, http.StatusBadGateway, err)
+			return
+		}
+		if c.Query("download") == "1" {
+			c.Header("Content-Type", "text/plain; charset=utf-8")
+			c.Header("Content-Disposition",
+				fmt.Sprintf("attachment; filename=%s.log", service.SafeLogName(project)))
+			c.String(http.StatusOK, service.RenderComposeLogSections(lines))
+			return
+		}
+		ok(c, gin.H{"project": project, "lines": lines})
 		return
 	}
-	ok(c, gin.H{"project": c.Query("project"), "logs": text})
+
+	// follow 流：SSE 头与单容器日志一致，禁用代理缓冲并立即刷出响应行。
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
+	c.Status(http.StatusOK)
+	c.Writer.Flush()
+
+	// emit 在 service 的单一 pump 线程内被回调，不存在并发写 ResponseWriter。
+	_ = h.svc.ProjectLogStream(c.Request.Context(), n, project, opts, func(line service.ComposeLogLine) error {
+		payload, err := json.Marshal(line)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(c.Writer, "event: log\ndata: %s\n\n", payload); err != nil {
+			return err
+		}
+		if flusher, ok := c.Writer.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		return nil
+	})
 }
 
 // runComposeAction 执行 SSH compose CLI 编排动作（up/down/pull/config）。
@@ -96,6 +142,54 @@ func (h *Handler) runProjectAction(c *gin.Context) {
 		return
 	}
 	result, err := h.svc.ProjectLifecycle(c.Request.Context(), n, body.Project, body.Action)
+	if err != nil {
+		failErr(c, http.StatusBadGateway, err)
+		return
+	}
+	ok(c, result)
+}
+
+// getComposeFile 经 SSH 读取节点上的 compose 文件内容（只读，compose:view）。
+func (h *Handler) getComposeFile(c *gin.Context) {
+	n, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	file, err := h.svc.ReadComposeFile(c.Request.Context(), n, c.Query("path"))
+	if err != nil {
+		failErr(c, http.StatusBadGateway, err)
+		return
+	}
+	ok(c, file)
+}
+
+// listComposeDir 经 SSH 列举节点某目录的一层条目（只读，compose:view），
+// 供「新建编排项目」向导选择 compose 文件与可选 .env。
+func (h *Handler) listComposeDir(c *gin.Context) {
+	n, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	entries, err := h.svc.ListNodeDirectory(c.Request.Context(), n, c.Query("path"))
+	if err != nil {
+		failErr(c, http.StatusBadGateway, err)
+		return
+	}
+	ok(c, entries)
+}
+
+// saveComposeFile 把面板内编辑的 YAML 内容安全写入节点（自动备份 + 原子替换 + 回读校验，compose:manage）。
+func (h *Handler) saveComposeFile(c *gin.Context) {
+	n, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	var in service.ComposeFileInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		fail(c, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+		return
+	}
+	result, err := h.svc.WriteComposeFile(c.Request.Context(), n, in)
 	if err != nil {
 		failErr(c, http.StatusBadGateway, err)
 		return

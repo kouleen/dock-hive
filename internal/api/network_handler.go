@@ -127,7 +127,8 @@ func (h *Handler) disconnectNetwork(c *gin.Context) {
 func (h *Handler) respondNetworkError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, service.ErrNetworkNameRequired),
-		errors.Is(err, service.ErrNetworkContainerRequired):
+		errors.Is(err, service.ErrNetworkContainerRequired),
+		errors.Is(err, service.ErrNetworkInvalidIPv6Subnet):
 		failErr(c, http.StatusBadRequest, err)
 	case errors.Is(err, service.ErrNetworkBuiltIn),
 		errors.Is(err, service.ErrNetworkInUse):

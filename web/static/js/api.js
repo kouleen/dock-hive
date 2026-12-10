@@ -9,6 +9,14 @@ export function setUnauthorizedHandler(fn) {
   unauthorizedHandler = fn;
 }
 
+// handleUnauthorized 统一的 401 收敛：清本地会话并触发登录视图。
+// 普通 JSON 请求在 request 内调用；镜像拉取等裸 fetch 流式接口也要显式调用，
+// 否则流式请求绕过封装会漏掉「token 失效自动登出」语义。
+export function handleUnauthorized() {
+  clearToken();
+  if (typeof unauthorizedHandler === 'function') unauthorizedHandler();
+}
+
 export function getToken() {
   return localStorage.getItem(TOKEN_KEY) || '';
 }
@@ -39,8 +47,7 @@ async function request(path, options = {}) {
   }
   if (resp.status === 401) {
     // token 缺失/失效/被登出：清本地会话并切登录页，避免后续请求继续 401 刷屏。
-    clearToken();
-    if (typeof unauthorizedHandler === 'function') unauthorizedHandler();
+    handleUnauthorized();
     throw new Error(payload?.message || '登录已失效，请重新登录');
   }
   if (!resp.ok || (payload && payload.code !== 0)) {

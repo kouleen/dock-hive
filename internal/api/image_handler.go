@@ -87,6 +87,50 @@ func (h *Handler) pullImage(c *gin.Context) {
 	_ = emit("done", gin.H{"reference": body.Reference})
 }
 
+// updateImage 按镜像原引用重新拉取更新，SSE 帧协议与 pullImage 一致；
+// done 帧额外携带更新前后镜像 ID 与 changed 标记，前端据此区分「已更新」与「已是最新」。
+func (h *Handler) updateImage(c *gin.Context) {
+	n, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	var body struct {
+		Reference string `json:"reference"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil || body.Reference == "" {
+		fail(c, http.StatusBadRequest, "镜像名 reference 不能为空")
+		return
+	}
+
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Connection", "keep-alive")
+	c.Header("X-Accel-Buffering", "no")
+	c.Status(http.StatusOK)
+	c.Writer.Flush()
+
+	emit := func(eventName string, data interface{}) error {
+		payload, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		if _, err := c.Writer.Write([]byte("event: " + eventName + "\ndata: " + string(payload) + "\n\n")); err != nil {
+			return err
+		}
+		c.Writer.Flush()
+		return nil
+	}
+
+	result, err := h.svc.UpdateImage(c.Request.Context(), n, body.Reference, func(msg service.PullMessage) {
+		_ = emit("progress", msg)
+	})
+	if err != nil {
+		_ = emit("error", gin.H{"message": err.Error()})
+		return
+	}
+	_ = emit("done", result)
+}
+
 // removeImage 路由使用通配符匹配带斜杠的镜像名（如 library/nginx:1.27）。
 func (h *Handler) removeImage(c *gin.Context) {
 	n, loaded := h.loadNode(c)

@@ -111,6 +111,9 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		secured.GET("/nodes/:id/compose/projects", h.requirePermission(auth.PermComposeView), h.listComposeProjects)
 		secured.GET("/nodes/:id/compose/services", h.requirePermission(auth.PermComposeView), h.listComposeServices)
 		secured.GET("/nodes/:id/compose/logs", h.requirePermission(auth.PermComposeView), h.composeLogs)
+		secured.GET("/nodes/:id/compose/file", h.requirePermission(auth.PermComposeView), h.getComposeFile)
+		secured.GET("/nodes/:id/compose/dir", h.requirePermission(auth.PermComposeView), h.listComposeDir)
+		secured.POST("/nodes/:id/compose/file", h.requirePermission(auth.PermComposeManage), h.saveComposeFile)
 		secured.POST("/nodes/:id/compose/action", h.requirePermission(auth.PermComposeManage), h.runComposeAction)
 		secured.POST("/nodes/:id/compose/project/action", h.requirePermission(auth.PermComposeManage), h.runProjectAction)
 
@@ -118,6 +121,7 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		secured.GET("/nodes/:id/images", h.requirePermission(auth.PermImageView), h.listImages)
 		secured.GET("/nodes/:id/images/inspect", h.requirePermission(auth.PermImageView), h.inspectImage)
 		secured.POST("/nodes/:id/images/pull", h.requirePermission(auth.PermImageManage), h.pullImage)
+		secured.POST("/nodes/:id/images/update", h.requirePermission(auth.PermImageManage), h.updateImage)
 		secured.DELETE("/nodes/:id/images", h.requirePermission(auth.PermImageManage), h.removeImage)
 		secured.POST("/nodes/:id/images/prune", h.requirePermission(auth.PermImageManage), h.pruneImages)
 

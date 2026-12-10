@@ -86,7 +86,7 @@ async function load() {
   }
 }
 
-// createNetworkModal 创建网络：名称必填，驱动默认 bridge（可手填 overlay 等），internal 开关。
+// createNetworkModal 创建网络：名称必填，驱动默认 bridge（可手填 overlay 等），internal/IPv6 开关。
 function createNetworkModal(node) {
   const form = document.createElement('div');
   form.innerHTML = `
@@ -98,11 +98,20 @@ function createNetworkModal(node) {
         <option value="bridge"></option>
         <option value="overlay"></option>
       </datalist></label>
-    <label class="switch field" style="margin-bottom:0">
+    <label class="switch field">
       <input type="checkbox" id="nwInternal"/>
       <span class="track"></span>
       <span class="switch-label">内部网络（隔离外部出口，仅网络内容器互通）</span>
     </label>
+    <label class="switch field">
+      <input type="checkbox" id="nwIPv6"/>
+      <span class="track"></span>
+      <span class="switch-label">开启 IPv6（双栈，容器获得 ULA/公网 IPv6 地址）</span>
+    </label>
+    <div id="nwIPv6Box" class="field" hidden style="margin-bottom:0">
+      <span>IPv6 子网<span class="hint">可选；留空由 Docker 自动分配，多节点规划建议显式指定 ULA 段，如 fd00:1::/64</span></span>
+      <input id="nwIPv6Subnet" class="mono" placeholder="fd00:1::/64" autocomplete="off"/>
+    </div>
     <div id="nwError" class="auth-error" hidden style="margin-top:14px"></div>`;
 
   const modal = openModal({ title: '创建网络', body: form });
@@ -118,16 +127,34 @@ function createNetworkModal(node) {
   modal.modal.appendChild(footer);
   cancelBtn.onclick = modal.close;
 
+  // IPv6 开关联动：关闭时收起并清空子网输入，避免把无效配置带给后端。
+  const ipv6Toggle = form.querySelector('#nwIPv6');
+  const ipv6Box = form.querySelector('#nwIPv6Box');
+  ipv6Toggle.onchange = () => {
+    ipv6Box.hidden = !ipv6Toggle.checked;
+    if (!ipv6Toggle.checked) form.querySelector('#nwIPv6Subnet').value = '';
+  };
+
   okBtn.onclick = async () => {
     const errBox = form.querySelector('#nwError');
     errBox.hidden = true;
+    const enableIPv6 = ipv6Toggle.checked;
+    const ipv6Subnet = form.querySelector('#nwIPv6Subnet').value.trim();
     const payload = {
       name: form.querySelector('#nwName').value.trim(),
       driver: form.querySelector('#nwDriver').value.trim(),
       internal: form.querySelector('#nwInternal').checked,
+      enable_ipv6: enableIPv6,
+      ipv6_subnet: enableIPv6 ? ipv6Subnet : '',
     };
     if (!payload.name) {
       errBox.textContent = '网络名称不能为空';
+      errBox.hidden = false;
+      return;
+    }
+    // 前端先拦一层明显非法的子网（必须含 / 掩码且是冒号分隔的 IPv6 写法），权威校验仍以后端为准。
+    if (enableIPv6 && ipv6Subnet && (!ipv6Subnet.includes(':') || !ipv6Subnet.includes('/'))) {
+      errBox.textContent = 'IPv6 子网格式不正确，应为 CIDR 写法，例如 fd00:1::/64';
       errBox.hidden = false;
       return;
     }

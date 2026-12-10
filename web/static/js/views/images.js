@@ -1,5 +1,5 @@
-// 镜像管理视图：列表、拉取（实时进度流）、删除、悬空镜像清理。
-import { api } from '../api.js';
+// 镜像管理视图：列表、拉取（实时进度流）、更新、删除、悬空镜像清理。
+import { api, getToken, handleUnauthorized } from '../api.js';
 import {
   openModal, confirmDialog, toast, escapeHTML, formatBytes, formatTime,
 } from '../ui.js';
@@ -15,20 +15,26 @@ export const imagesView = {
         <div>请先在右上角选择一个节点</div></div>`;
       return;
     }
+    const canManage = hasPermission('image:manage');
     el.innerHTML = `
       <div class="panel">
         <div class="panel-head">
           <div class="title">镜像 · ${escapeHTML(node.name)}</div>
           <div class="spacer"></div>
-          <button class="btn" id="btnPrune">清理悬空镜像</button>
-          <button class="btn btn-primary" id="btnPull">拉取镜像</button>
+          ${canManage ? `
+            <button class="btn" id="btnPrune">清理悬空镜像</button>
+            <button class="btn btn-primary" id="btnPull">拉取镜像</button>` : ''}
         </div>
         <div class="panel-body table-wrap">
           <div id="imageTable"><div class="loading">加载中…</div></div>
         </div>
       </div>`;
-    document.getElementById('btnPull').onclick = openPull;
-    document.getElementById('btnPrune').onclick = prune;
+    // 两个写按钮仅 image:manage 时渲染，只读用户无此元素，判空后再绑定避免 null 异常，
+    // 同时与行内「更新/删除」按钮的权限口径保持一致。
+    const btnPull = document.getElementById('btnPull');
+    const btnPrune = document.getElementById('btnPrune');
+    if (btnPull) btnPull.onclick = openPull;
+    if (btnPrune) btnPrune.onclick = prune;
     await load();
   },
 };
@@ -61,6 +67,7 @@ async function load() {
                 <div class="actions">
                   ${hasPermission('container:manage') ? `<button class="btn btn-sm" data-act="run" data-id="${encodeURIComponent(img.id)}">创建容器</button>` : ''}
                   <button class="btn btn-sm" data-act="detail" data-id="${encodeURIComponent(img.id)}">详情</button>
+                  ${hasPermission('image:manage') && !img.dangling ? `<button class="btn btn-sm" data-act="update" data-id="${encodeURIComponent(img.id)}">更新</button>` : ''}
                   ${hasPermission('image:manage') ? `<button class="btn btn-sm btn-danger" data-act="remove" data-id="${encodeURIComponent(img.id)}">删除</button>` : ''}
                 </div>
               </td>
@@ -72,6 +79,7 @@ async function load() {
         const target = images.find((x) => encodeURIComponent(x.id) === btn.dataset.id);
         if (btn.dataset.act === 'detail') return openImageDetail(node, target);
         if (btn.dataset.act === 'run') return runFromImage(node, target);
+        if (btn.dataset.act === 'update') return updateImage(node, target);
         removeImage(btn.dataset.id, target);
       };
     });
@@ -213,9 +221,46 @@ function openPull() {
 
   // Docker 对每个 layer 高频推送 Downloading/Extracting 进度，同一 layer 必须原地更新一行，
   // 否则每条都 append 会让 DOM 无限增长、界面刷屏；无 id 的全局状态合并到顶部单行。
+  const renderMsg = createProgressRenderer(progress);
+
+  cancelBtn.onclick = () => {
+    if (abortCtrl) abortCtrl.abort();
+    else modal.close();
+  };
+
+  pullBtn.onclick = async () => {
+    const reference = body.querySelector('#pullRef').value.trim();
+    if (!reference) return toast('请输入镜像名', 'error');
+    abortCtrl = new AbortController();
+    pullBtn.disabled = true;
+    cancelBtn.textContent = '取消拉取';
+    progress.innerHTML = '';
+    renderMsg({ status: '开始拉取 ' + reference + ' …' });
+    try {
+      await streamImageAction(node.id, 'pull', { reference }, renderMsg, abortCtrl.signal);
+      renderMsg({ status: '✓ 拉取完成' });
+      toast('镜像拉取成功', 'success');
+      load();
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        renderMsg({ status: '已取消拉取' });
+      } else {
+        renderMsg({ status: '✗ ' + err.message });
+        toast(err.message, 'error', 5000);
+      }
+    } finally {
+      abortCtrl = null;
+      pullBtn.disabled = false;
+      cancelBtn.textContent = '关闭';
+    }
+  };
+}
+
+// createProgressRenderer 生成 SSE 进度帧渲染器：layer 级消息按 id 原地更新，全局状态置顶单行。
+function createProgressRenderer(progress) {
   const layerRows = new Map();
   let statusRow = null;
-  const renderMsg = (msg) => {
+  return (msg) => {
     if (msg.id) {
       let row = layerRows.get(msg.id);
       if (!row) {
@@ -239,50 +284,26 @@ function openPull() {
     }
     progress.scrollTop = progress.scrollHeight;
   };
-
-  cancelBtn.onclick = () => {
-    if (abortCtrl) abortCtrl.abort();
-    else modal.close();
-  };
-
-  pullBtn.onclick = async () => {
-    const reference = body.querySelector('#pullRef').value.trim();
-    if (!reference) return toast('请输入镜像名', 'error');
-    abortCtrl = new AbortController();
-    pullBtn.disabled = true;
-    cancelBtn.textContent = '取消拉取';
-    progress.innerHTML = '';
-    layerRows.clear();
-    statusRow = null;
-    renderMsg({ status: '开始拉取 ' + reference + ' …' });
-    try {
-      await streamPull(node.id, reference, renderMsg, abortCtrl.signal);
-      renderMsg({ status: '✓ 拉取完成' });
-      toast('镜像拉取成功', 'success');
-      load();
-    } catch (err) {
-      if (err.name === 'AbortError') {
-        renderMsg({ status: '已取消拉取' });
-      } else {
-        renderMsg({ status: '✗ ' + err.message });
-        toast(err.message, 'error', 5000);
-      }
-    } finally {
-      abortCtrl = null;
-      pullBtn.disabled = false;
-      cancelBtn.textContent = '关闭';
-    }
-  };
 }
 
-// streamPull 读取 POST 返回的 SSE 风格帧并回调进度；signal 用于 AbortController 中途取消。
-async function streamPull(nodeID, reference, onProgress, signal) {
-  const resp = await fetch(`/api/nodes/${nodeID}/images/pull`, {
+// streamImageAction 读取 POST 返回的 SSE 风格帧并回调进度；resolve done 帧数据，signal 支持中途取消。
+// action 为 pull/update，payload 为请求体。
+// 注意：这是绕过 api.request 的裸 fetch，必须手动注入 Bearer token，否则鉴权中间件直接 401；
+// 401 时同样要走统一的清会话+跳登录，不能只在弹窗里报「未登录」。
+async function streamImageAction(nodeID, action, payload, onProgress, signal) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const resp = await fetch(`/api/nodes/${nodeID}/images/${action}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ reference }),
+    headers,
+    body: JSON.stringify(payload),
     signal,
   });
+  if (resp.status === 401) {
+    handleUnauthorized();
+    throw new Error('登录已失效，请重新登录');
+  }
   if (!resp.ok || !resp.body) {
     let msg = `HTTP ${resp.status}`;
     try { msg = (await resp.json()).message || msg; } catch { /* 非 JSON */ }
@@ -304,10 +325,110 @@ async function streamPull(nodeID, reference, onProgress, signal) {
       if (event === 'progress') {
         onProgress(JSON.parse(data));
       } else if (event === 'error') {
-        throw new Error(JSON.parse(data).message || '拉取失败');
+        throw new Error(JSON.parse(data).message || '操作失败');
       } else if (event === 'done') {
-        return;
+        return JSON.parse(data);
       }
     }
   }
+  throw new Error('连接意外结束，未收到完成帧');
+}
+
+// updateImage 按镜像原有引用重新拉取更新；多 tag 镜像可选择具体引用。
+// 明确告知两条语义：旧镜像变悬空不自动删除、运行中容器需重建才会切换新版本。
+async function updateImage(node, img) {
+  const refs = (img.repo_tags || []).filter((t) => t && t !== '<none>:<none>');
+  if (!refs.length) {
+    toast('悬空镜像没有可拉取的仓库标签，无法更新', 'error', 5000);
+    return;
+  }
+
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <label class="field"><span>更新引用<span class="hint">按该引用从仓库重新拉取最新版本</span></span>
+      ${refs.length > 1
+        ? `<select id="updRef" class="mono">${refs.map((r) => `<option value="${escapeHTML(r)}">${escapeHTML(r)}</option>`).join('')}</select>`
+        : `<input id="updRef" class="mono" value="${escapeHTML(refs[0])}" readonly/>`}
+    </label>
+    <div class="compose-tip warn" style="margin:0 0 12px">
+      更新只拉取新镜像，不会自动重建容器：正在运行的容器仍使用旧版本，需手动重建后才会切换；旧镜像会变为悬空（&lt;none&gt;）状态，不会被自动删除。
+    </div>
+    <div id="updProgress" style="max-height:42vh;overflow:auto"></div>`;
+  const footer = document.createElement('div');
+  footer.style.display = 'flex';
+  footer.style.gap = '10px';
+  footer.innerHTML = `
+    <button class="btn" data-act="cancel">关闭</button>
+    <button class="btn btn-primary" data-act="update">开始更新</button>`;
+
+  let abortCtrl = null;
+  const modal = openModal({
+    title: `更新镜像 · ${img.short_id}`,
+    body,
+    footer,
+    onClose: () => abortCtrl?.abort(),
+  });
+  const progress = body.querySelector('#updProgress');
+  const renderMsg = createProgressRenderer(progress);
+  const cancelBtn = footer.querySelector('[data-act=cancel]');
+  const updateBtn = footer.querySelector('[data-act=update]');
+
+  cancelBtn.onclick = () => {
+    if (abortCtrl) abortCtrl.abort();
+    else modal.close();
+  };
+
+  updateBtn.onclick = async () => {
+    const reference = body.querySelector('#updRef').value.trim();
+    const confirmed = await confirmDialog({
+      title: '更新镜像',
+      content: `将重新拉取 ${reference} 并覆盖本地 tag。\n运行中的容器不会自动切换，需后续手动重建。`,
+      confirmText: '开始更新',
+    });
+    if (!confirmed) return;
+
+    abortCtrl = new AbortController();
+    updateBtn.disabled = true;
+    cancelBtn.textContent = '取消更新';
+    renderMsg({ status: '开始更新 ' + reference + ' …' });
+    try {
+      const result = await streamImageAction(node.id, 'update', { reference }, renderMsg, abortCtrl.signal);
+      if (result.already_latest) {
+        renderMsg({ status: '✓ 远端无新版本，当前已是最新（镜像 ID 未变化）' });
+        toast('镜像已是最新', 'success');
+      } else {
+        renderMsg({ status: `✓ 更新完成：${result.old_short_id} → ${result.new_short_id}` });
+        showUpdateResult(result);
+        toast('镜像已更新，旧镜像变为悬空状态', 'success', 5000);
+      }
+      load();
+    } catch (err) {
+      if (err.name === 'AbortError') {
+        renderMsg({ status: '已取消更新' });
+      } else {
+        renderMsg({ status: '✗ ' + err.message });
+        toast(err.message, 'error', 5000);
+      }
+    } finally {
+      abortCtrl = null;
+      updateBtn.disabled = false;
+      cancelBtn.textContent = '关闭';
+    }
+  };
+}
+
+// showUpdateResult 回显一次镜像更新的前后 ID 与后续动作提示。
+function showUpdateResult(result) {
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <div class="result-status ok">✅ 镜像已更新到仓库最新版本</div>
+    <dl class="detail-grid" style="margin-top:14px">
+      <dt>引用</dt><dd class="mono">${escapeHTML(result.reference)}</dd>
+      <dt>旧镜像 ID</dt><dd class="mono">${escapeHTML(result.old_short_id || '-')}</dd>
+      <dt>新镜像 ID</dt><dd class="mono">${escapeHTML(result.new_short_id || '-')}</dd>
+    </dl>
+    <div class="compose-tip warn" style="margin-top:12px">
+      旧镜像已变为悬空（&lt;none&gt;）状态且仍被现有容器引用；重建容器后可在「清理悬空镜像」中回收其磁盘空间。
+    </div>`;
+  openModal({ title: '更新结果', body, wide: true });
 }

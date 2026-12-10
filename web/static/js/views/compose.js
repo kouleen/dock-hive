@@ -3,10 +3,11 @@
 // - 项目级启动/停止/重启走 SDK，逐容器驱动，不解析 YAML；
 // - up/down/pull/config 走 SSH compose CLI，仅 SSH 节点可用，非 SSH 节点按钮置灰并说明原因。
 // 所有外部输入在后端经白名单 + shellQuote 转义；前端仅做绝对路径的前置提示，不承担安全边界。
-import { api } from '../api.js';
-import { openModal, confirmDialog, toast, escapeHTML } from '../ui.js';
+import { api, eventSourceURL } from '../api.js';
+import { openModal, confirmDialog, toast, escapeHTML, downloadText } from '../ui.js';
 import { currentNode } from '../store.js';
 import { hasPermission } from '../auth.js';
+import { stripAnsi, parseLogLine } from './containers.js';
 
 // CLI 编排动作元数据：down 标注危险操作，config 为只读校验。
 const CLI_ACTIONS = {
@@ -39,6 +40,7 @@ export const composeView = {
         <div class="panel-head">
           <div class="title">Compose 编排 · ${escapeHTML(node.name)}</div>
           <div class="spacer"></div>
+          ${canManage ? `<button class="btn btn-primary" id="btnNewCompose" disabled title="加载中…">＋ 新建</button>` : ''}
           <button class="btn" id="btnRefreshCompose">刷新</button>
         </div>
         <div id="composeCapTip"></div>
@@ -46,7 +48,14 @@ export const composeView = {
           <div id="composeTable"><div class="loading">加载中…</div></div>
         </div>
       </div>`;
-    document.getElementById('btnRefreshCompose').onclick = loadAll;
+    // 必须用箭头函数包裹：直接把 loadAll 当处理器时，浏览器会把 MouseEvent 当作
+    // 第一个参数 node 传入（默认参数 currentNode() 仅在实参为 undefined 时生效），
+    // 导致 node.id 为 undefined、请求拼成 /nodes/undefined/... 报「节点 ID 非法」。
+    document.getElementById('btnRefreshCompose').onclick = () => loadAll();
+    const newBtn = document.getElementById('btnNewCompose');
+    if (newBtn) {
+      newBtn.onclick = () => newProjectWizard(node);
+    }
     await loadAll(node, canManage);
   },
 };
@@ -70,16 +79,26 @@ async function loadAll(node = currentNode(), canManage = hasPermission('compose:
 
 // renderCapTip 非 SSH 节点给出能力边界说明，告知编排按钮为何置灰。
 function renderCapTip(tip) {
+  // 「新建」依赖 SSH shell（目录列举/写文件/CLI），与编排能力同生命周期。
+  const newBtn = document.getElementById('btnNewCompose');
   if (!tip) return;
   if (capability.orchestration) {
+    if (newBtn) {
+      newBtn.disabled = false;
+      newBtn.title = '指定目录新建 compose 编排项目';
+    }
     const bin = capability.compose_binary
       ? `已探测到 <b class="mono">${escapeHTML(capability.compose_binary)}</b>`
       : '节点为 SSH 接入，但<b>尚未探测到 compose CLI</b>，编排动作将提示安装';
     tip.innerHTML = `<div class="compose-tip ok">🧩 ${bin}，支持完整 compose 编排。</div>`;
     return;
   }
+  if (newBtn) {
+    newBtn.disabled = true;
+    newBtn.title = '仅 SSH 接入节点支持新建编排项目';
+  }
   tip.innerHTML = `<div class="compose-tip warn">🔒 当前节点为 <b>${escapeHTML(capability.mode || '-')}</b> 接入，无主机 shell 通道：
-    仅支持项目查看、启动/停止/重启与日志；<b>up/down/pull/config 需 SSH 接入节点</b>。</div>`;
+    仅支持项目查看、启动/停止/重启与日志；<b>up/down/pull/config 与新建编排需 SSH 接入节点</b>。</div>`;
 }
 
 // projectBadge 把后端聚合状态映射为中文徽章，partial 复用 restarting 的琥珀色。
@@ -91,6 +110,46 @@ function projectBadge(status) {
   };
   const [cls, text] = map[status] || ['unknown', status || '未知'];
   return `<span class="badge ${cls}">${escapeHTML(text)}</span>`;
+}
+
+// projectActionState 以项目聚合状态为唯一数据源，派生项目级动作按钮的可用性矩阵：
+// running（全部运行）时「启动」无作用对象；stopped（全部停止）时「停止/重启」无运行容器；
+// partial（部分运行）三者皆有意义；未知状态默认全部可用，避免新枚举把操作锁死。
+function projectActionState(status) {
+  const on = { enabled: true, reason: '' };
+  const off = (reason) => ({ enabled: false, reason });
+  switch (status) {
+    case 'running':
+      return {
+        start: off('项目所有服务已在运行，无需启动'),
+        stop: on,
+        restart: on,
+      };
+    case 'partial':
+      return { start: on, stop: on, restart: on };
+    case 'stopped':
+      return {
+        start: on,
+        stop: off('项目没有运行中的容器，无需停止'),
+        restart: off('项目没有运行中的容器，请先启动'),
+      };
+    default:
+      return { start: on, stop: on, restart: on };
+  }
+}
+
+// projectActionButtons 始终渲染三个项目级按钮（保留表格结构稳定，不随状态增删导致布局跳动），
+// 仅按状态矩阵切换 disabled 与 title 提示。
+function projectActionButtons(p, canManage, orchEnabled) {
+  if (!canManage) return '';
+  const state = projectActionState(p.status);
+  const dis = (slot) => (slot.enabled ? '' : ` disabled title="${escapeHTML(slot.reason)}"`);
+  return `
+                  <button class="btn btn-sm" data-act="sdk" data-sdk="start"${dis(state.start)}>启动</button>
+                  <button class="btn btn-sm btn-danger" data-act="sdk" data-sdk="stop"${dis(state.stop)}>停止</button>
+                  <button class="btn btn-sm" data-act="sdk" data-sdk="restart"${dis(state.restart)}>重启</button>
+                  <button class="btn btn-sm btn-primary" data-act="orchestrate"
+                    ${orchEnabled ? '' : 'disabled title="仅 SSH 接入节点支持 compose 编排"'}>编排</button>`;
 }
 
 function renderProjects(box, node, projects, canManage) {
@@ -116,13 +175,7 @@ function renderProjects(box, node, projects, canManage) {
               <div class="actions">
                 <button class="btn btn-sm" data-act="services">服务</button>
                 <button class="btn btn-sm" data-act="logs">日志</button>
-                ${canManage ? `
-                  <button class="btn btn-sm" data-act="sdk" data-sdk="start">启动</button>
-                  <button class="btn btn-sm btn-danger" data-act="sdk" data-sdk="stop">停止</button>
-                  <button class="btn btn-sm" data-act="sdk" data-sdk="restart">重启</button>
-                  <button class="btn btn-sm btn-primary" data-act="orchestrate"
-                    ${orchEnabled ? '' : 'disabled title="仅 SSH 接入节点支持 compose 编排"'}>编排</button>
-                ` : ''}
+                ${projectActionButtons(p, canManage, orchEnabled)}
               </div>
             </td>
           </tr>`).join('')}
@@ -133,6 +186,7 @@ function renderProjects(box, node, projects, canManage) {
     const project = projects.find((p) => p.name === btn.closest('tr').dataset.project);
     if (!project) return;
     btn.onclick = () => {
+      if (btn.disabled) return;
       const act = btn.dataset.act;
       if (act === 'services') return servicesModal(node, project);
       if (act === 'logs') return logsModal(node, project);
@@ -163,11 +217,22 @@ async function sdkAction(node, project, action) {
 }
 
 // orchestrateModal SSH compose 编排：编辑 compose 文件路径（预填 label 发现值）后选择动作。
-function orchestrateModal(node, project) {
+// envFile 可选，由「新建编排项目」向导带入的 .env 绝对路径，映射 compose 顶层 --env-file。
+function orchestrateModal(node, project, envFile = '') {
   const form = document.createElement('div');
   form.innerHTML = `
     <label class="field"><span>Compose 文件路径<span class="hint">节点上的绝对路径，每行一个；多文件按顺序覆盖合并</span></span>
       <textarea id="cfFiles" rows="3" class="mono" placeholder="/opt/app/docker-compose.yml">${escapeHTML((project.config_files || []).join('\n'))}</textarea></label>
+    <div class="compose-file-row">
+      <button class="btn btn-sm" id="btnEditFile">✎ 编辑/新建 YAML 文件</button>
+      <span class="hint">经 SSH 写入节点，覆盖前自动备份并回读校验</span>
+    </div>
+    <label class="field"><span>.env 文件（可选）<span class="hint">映射 compose 顶层 --env-file，用于变量插值；留空则不加载</span></span>
+      <div class="editor-path-row">
+        <input id="cfEnv" class="mono" value="${escapeHTML(envFile || '')}" placeholder="/opt/app/.env（可留空）" autocomplete="off"/>
+        <button class="btn btn-sm" id="btnEditEnv" type="button">✎ 编辑 .env</button>
+      </div>
+    </label>
     <label class="field"><span>项目名（-p，可选）</span>
       <input id="cfProject" class="mono" value="${escapeHTML(project.name)}" autocomplete="off"/></label>
     <label class="field" style="margin-bottom:0"><span>限定服务（可选，空格或逗号分隔；留空作用于全部服务）</span>
@@ -175,6 +240,28 @@ function orchestrateModal(node, project) {
     <div id="cfError" class="auth-error" hidden style="margin-top:12px"></div>
     <div class="compose-actions" id="cfActions"></div>`;
   const modal = openModal({ title: `Compose 编排 · ${project.name}`, body: form, wide: true });
+
+  // 打开 YAML 编辑器；保存成功后把目标路径自动并入文件列表（去重），免去手工复制路径。
+  form.querySelector('#btnEditFile').onclick = () => {
+    const firstPath = form.querySelector('#cfFiles').value
+      .split('\n').map((s) => s.trim()).filter(Boolean)[0] || '';
+    fileEditorModal(node, project, firstPath, (savedPath) => {
+      const box = form.querySelector('#cfFiles');
+      const lines = box.value.split('\n').map((s) => s.trim()).filter(Boolean);
+      if (!lines.includes(savedPath)) {
+        lines.push(savedPath);
+        box.value = lines.join('\n');
+      }
+    });
+  };
+
+  // 打开 .env 编辑器（复用同一安全写入通道）；保存后回填到 --env-file 输入框。
+  form.querySelector('#btnEditEnv').onclick = () => {
+    const envPath = form.querySelector('#cfEnv').value.trim();
+    fileEditorModal(node, project, envPath, (savedPath) => {
+      form.querySelector('#cfEnv').value = savedPath;
+    });
+  };
 
   const actionsBox = form.querySelector('#cfActions');
   Object.entries(CLI_ACTIONS).forEach(([key, meta]) => {
@@ -203,20 +290,27 @@ async function runCLI(node, projectName, action, form, modal) {
     return;
   }
   const project = form.querySelector('#cfProject').value.trim();
+  // .env 为可选项：留空不下发；填写则同样强制绝对路径，后端再做权威校验与转义。
+  const envFile = form.querySelector('#cfEnv').value.trim();
+  if (envFile && !envFile.startsWith('/')) {
+    errBox.textContent = '.env 文件路径必须是节点上的绝对路径（以 / 开头），或留空不使用';
+    errBox.hidden = false;
+    return;
+  }
   const services = form.querySelector('#cfServices').value
     .split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
 
   const meta = CLI_ACTIONS[action];
   const confirmed = await confirmDialog({
     title: meta.label,
-    content: `确认在节点「${node.name}」对项目「${project || projectName}」执行【${meta.label}】？\n${meta.desc}`,
+    content: `确认在节点「${node.name}」对项目「${project || projectName}」执行【${meta.label}】？\n${meta.desc}${envFile ? `\n将加载环境文件：${envFile}` : ''}`,
     danger: meta.danger, confirmText: meta.label,
   });
   if (!confirmed) return;
 
   const loading = openModal({ title: `执行中 · ${meta.label}`, body: '<div class="loading">命令正在节点上执行，请稍候…</div>' });
   try {
-    const result = await api.post(`/nodes/${node.id}/compose/action`, { action, project, files, services });
+    const result = await api.post(`/nodes/${node.id}/compose/action`, { action, project, files, env_file: envFile, services });
     loading.close();
     modal.close();
     showResultModal(`${meta.label} · ${project || projectName}`, result);
@@ -257,34 +351,331 @@ async function servicesModal(node, project) {
   }
 }
 
-// logsModal 拉取项目聚合日志，按服务分节，支持调整 tail 行数。
+// 日志历史/翻页/DOM 上限常量，与容器日志查看器保持同一量级，避免两类日志体验不一致。
+const LOG_HISTORY_TAIL = 10;
+const LOG_HISTORY_PAGE = 50;
+const LOG_MAX_LINES = 5000;
+
+// 服务标签配色板：按服务名哈希稳定取色，同一服务在弹窗生命周期内颜色不变，便于在多服务混排中区分来源。
+const SVC_PALETTE = ['#2563eb', '#0891b2', '#7c3aed', '#059669', '#d97706', '#dc2626', '#db2777', '#4f46e5'];
+function serviceColor(name) {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return SVC_PALETTE[h % SVC_PALETTE.length];
+}
+
+// logsModal 项目聚合日志查看器，交互与单容器日志完全同构：关键词过滤、时间窗、SSE 跟随、
+// 时间戳/自动换行开关、清屏、下载、向上翻页、回到底部；区别仅在每行带服务标签、数据为多路 fan-in。
 async function logsModal(node, project) {
-  let tail = 200;
-  const modal = openModal({
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <div class="log-toolbar">
+      <input id="logSearch" placeholder="关键词过滤…"/>
+      <select id="logSince" title="按时间范围过滤">
+        <option value="30" selected>最近30分钟</option>
+        <option value="60">最近1小时</option>
+        <option value="180">最近3小时</option>
+        <option value="360">最近6小时</option>
+        <option value="all">全部</option>
+      </select>
+      <label class="switch">
+        <input type="checkbox" id="logFollow" checked/>
+        <span class="track"></span><span class="switch-label">跟随</span>
+      </label>
+      <label class="switch">
+        <input type="checkbox" id="logTS" checked/>
+        <span class="track"></span><span class="switch-label">时间戳</span>
+      </label>
+      <label class="switch">
+        <input type="checkbox" id="logWrap" checked/>
+        <span class="track"></span><span class="switch-label">自动换行</span>
+      </label>
+      <button class="btn btn-sm" id="logClear">清屏</button>
+      <button class="btn btn-sm" id="logDownload">下载</button>
+      <span class="muted" id="logCount" style="font-size:12px;margin-left:auto"></span>
+    </div>
+    <div class="log-wrap">
+      <div class="log-top-hint" id="logTopHint">向上滚动加载更早日志</div>
+      <div class="log-box" id="logBox"></div>
+      <button class="log-jump-bottom" id="logJump" style="display:none">↓ 回到底部</button>
+    </div>`;
+  let es = null;
+  // session 令牌：旧 follow 连接残留的 onerror 凭令牌比对丢弃，断线提示每次最多一行。
+  let session = 0;
+  // onClose 保证弹窗以任意方式关闭都断开 follow 流，避免 EventSource 后台自动重连刷请求。
+  openModal({
     title: `项目日志 · ${project.name}`,
-    body: `<div class="log-toolbar">
-        <label>尾部行数 <input id="logTail" type="number" min="10" max="5000" value="${tail}" class="mono" style="width:90px"/></label>
-        <button class="btn btn-sm" id="logReload">刷新</button>
-      </div>
-      <pre id="logPre" class="log-pre"><div class="loading">加载中…</div></pre>`,
+    body,
     wide: true,
+    onClose: () => es?.close(),
   });
-  const fetchLogs = async () => {
-    const pre = modal.bodyEl.querySelector('#logPre');
-    pre.innerHTML = '<div class="loading">加载中…</div>';
-    try {
-      const data = await api.get(`/nodes/${node.id}/compose/logs?project=${encodeURIComponent(project.name)}&tail=${tail}`);
-      pre.textContent = data.logs || '（无日志输出）';
-    } catch (err) {
-      pre.textContent = '日志加载失败: ' + err.message;
+
+  const logBox = body.querySelector('#logBox');
+  const topHint = body.querySelector('#logTopHint');
+  const jumpBtn = body.querySelector('#logJump');
+  const projectQ = encodeURIComponent(project.name);
+
+  // —— 历史分页与跟随状态（语义与容器日志一致）——
+  const keySet = new Set();
+  let oldestTs = null;       // 当前全局最旧行时间戳，作为下一次 until 翻页游标（对所有服务容器生效）
+  let hasMoreOlder = true;
+  let loadingOlder = false;
+  let autoFollow = true;
+  let showTS = body.querySelector('#logTS').checked;
+  let tailWindow = LOG_HISTORY_TAIL;
+  let sinceIso = '';
+  let reloadSeq = 0;
+
+  const readSinceIso = () => {
+    const mins = Number(body.querySelector('#logSince').value);
+    return Number.isFinite(mins) && mins > 0 ? new Date(Date.now() - mins * 60000).toISOString() : '';
+  };
+  const isPinnedToBottom = () =>
+    logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 8;
+  // 去重键纳入服务名，避免不同服务的相同正文/时间戳被误判为重复行。
+  const lineKey = (rec, ts, content) => `${rec.service}|${ts ? ts + '|' : ''}${content}`;
+
+  const renderLineContent = (div, rec, ts, content) => {
+    div.textContent = '';
+    const tag = document.createElement('span');
+    tag.className = 'svc-tag';
+    tag.textContent = rec.service;
+    tag.style.setProperty('--svc-color', serviceColor(rec.service));
+    div.appendChild(tag);
+    if (showTS && ts) {
+      const tsEl = document.createElement('span');
+      tsEl.className = 'ts';
+      tsEl.textContent = ts;
+      div.append(tsEl, document.createTextNode(' ' + content));
+    } else {
+      div.appendChild(document.createTextNode(' ' + content));
     }
   };
-  modal.bodyEl.querySelector('#logReload').onclick = () => {
-    const v = parseInt(modal.bodyEl.querySelector('#logTail').value, 10);
-    tail = Number.isFinite(v) && v > 0 ? v : 200;
-    fetchLogs();
+
+  // buildLineDiv 把结构化记录 {service,stream,line} 渲染为带去重键/时间戳游标的 DOM 节点。
+  const buildLineDiv = (rec) => {
+    const { ts, content } = parseLogLine(rec.line);
+    const div = document.createElement('div');
+    div.className = `log-line ${rec.stream === 'stderr' ? 'stderr' : ''}`;
+    const key = lineKey(rec, ts, content);
+    div.dataset.key = key;
+    div.dataset.ts = ts || '';
+    div.dataset.raw = rec.line;
+    div.dataset.svc = rec.service;
+    renderLineContent(div, rec, ts, content);
+    return { div, key, ts };
   };
-  fetchLogs();
+
+  const trimToLimit = (focus) => {
+    while (logBox.childElementCount > LOG_MAX_LINES) {
+      const node = focus === 'bottom' ? logBox.firstChild : logBox.lastChild;
+      if (!node) break;
+      keySet.delete(node.dataset.key);
+      node.remove();
+    }
+  };
+
+  const applyFilter = () => {
+    const kw = body.querySelector('#logSearch').value.trim().toLowerCase();
+    let visible = 0;
+    logBox.querySelectorAll('.log-line').forEach((line) => {
+      const hidden = !!kw && !line.dataset.raw.toLowerCase().includes(kw);
+      line.classList.toggle('hide', hidden);
+      if (!hidden) visible++;
+    });
+    const total = logBox.childElementCount;
+    body.querySelector('#logCount').textContent = kw
+      ? `匹配 ${visible} / 共 ${total} 行`
+      : `${total} 行`;
+  };
+  const updateCount = () => applyFilter();
+  body.querySelector('#logSearch').oninput = applyFilter;
+
+  // appendRecord 追加一行（首屏历史 + SSE 实时），ANSI 码在此统一剥离。
+  const appendRecord = (rec) => {
+    const clean = { ...rec, line: stripAnsi(rec.line) };
+    const { div, key } = buildLineDiv(clean);
+    if (keySet.has(key)) return;
+    keySet.add(key);
+    logBox.appendChild(div);
+    trimToLimit('bottom');
+    if (autoFollow) logBox.scrollTop = logBox.scrollHeight;
+    updateCount();
+  };
+
+  // prependRecords 头插更早日志（旧→新），按高度差修正 scrollTop 保持视口不跳动；重复按键跳过。
+  const prependRecords = (records) => {
+    const frag = document.createDocumentFragment();
+    let added = 0;
+    let newOldest = null;
+    for (const rec of records) {
+      const clean = { ...rec, line: stripAnsi(rec.line) };
+      const { div, key, ts } = buildLineDiv(clean);
+      if (keySet.has(key)) continue;
+      keySet.add(key);
+      frag.appendChild(div);
+      added++;
+      if (ts && !newOldest) newOldest = ts;
+    }
+    if (added === 0) return 0;
+    const prevHeight = logBox.scrollHeight;
+    const prevTop = logBox.scrollTop;
+    logBox.insertBefore(frag, logBox.firstChild);
+    logBox.scrollTop = prevTop + (logBox.scrollHeight - prevHeight);
+    if (newOldest) oldestTs = newOldest;
+    trimToLimit('top');
+    updateCount();
+    return added;
+  };
+
+  const markNoMore = (msg = '已到最早日志') => {
+    hasMoreOlder = false;
+    topHint.textContent = msg;
+  };
+
+  // historyURL 组装一次性历史查询（follow=0），返回结构化 {lines:[{service,stream,line}]}。
+  const historyURL = (extra) => {
+    const q = new URLSearchParams({ follow: '0', timestamps: '1', ...extra });
+    return `/nodes/${node.id}/compose/logs?project=${projectQ}&${q.toString()}`;
+  };
+
+  // loadOlder 以全局最旧时间戳为 until，让每个服务容器返回该时刻之前的日志，窗口逐页递增。
+  const loadOlder = async () => {
+    if (loadingOlder || !hasMoreOlder) return;
+    if (!oldestTs) { markNoMore('该日志无时间戳，不支持向前翻页'); return; }
+    loadingOlder = true;
+    const token = reloadSeq;
+    topHint.textContent = '加载更早日志…';
+    tailWindow += LOG_HISTORY_PAGE;
+    try {
+      const extra = { tail: String(tailWindow), until: oldestTs };
+      if (sinceIso) extra.since = sinceIso;
+      const data = await api.get(historyURL(extra));
+      if (token !== reloadSeq) return;
+      const added = prependRecords(data.lines || []);
+      if (added === 0) {
+        markNoMore(sinceIso ? '已到时间范围起点' : '已到最早日志');
+        return;
+      }
+      topHint.textContent = '向上滚动加载更早日志';
+      if (hasMoreOlder && logBox.scrollHeight <= logBox.clientHeight + 40) {
+        loadingOlder = false;
+        await loadOlder();
+      }
+    } catch (err) {
+      tailWindow -= LOG_HISTORY_PAGE;
+      topHint.textContent = '更早日志加载失败：' + err.message;
+    } finally {
+      loadingOlder = false;
+    }
+  };
+
+  logBox.addEventListener('scroll', () => {
+    if (logBox.scrollTop < 30) void loadOlder();
+    if (isPinnedToBottom()) {
+      autoFollow = true;
+      jumpBtn.style.display = 'none';
+    } else {
+      autoFollow = false;
+      jumpBtn.style.display = '';
+    }
+  });
+  jumpBtn.onclick = () => {
+    logBox.scrollTop = logBox.scrollHeight;
+    autoFollow = true;
+    jumpBtn.style.display = 'none';
+  };
+
+  const reloadHistory = async () => {
+    const token = ++reloadSeq;
+    logBox.innerHTML = '';
+    keySet.clear();
+    oldestTs = null;
+    hasMoreOlder = true;
+    tailWindow = LOG_HISTORY_TAIL;
+    sinceIso = readSinceIso();
+    topHint.textContent = '向上滚动加载更早日志';
+    updateCount();
+    try {
+      const extra = { tail: String(LOG_HISTORY_TAIL) };
+      if (sinceIso) extra.since = sinceIso;
+      const data = await api.get(historyURL(extra));
+      if (token !== reloadSeq) return;
+      const records = data.lines || [];
+      records.forEach(appendRecord);
+      for (const rec of records) {
+        const { ts } = parseLogLine(stripAnsi(rec.line));
+        if (ts) { oldestTs = ts; break; }
+      }
+      if (!oldestTs) {
+        markNoMore(records.length === 0 ? (sinceIso ? '该时间范围内暂无日志' : '暂无日志') : '该日志无时间戳，不支持向前翻页');
+      } else if (hasMoreOlder && logBox.scrollHeight <= logBox.clientHeight + 40) {
+        void loadOlder();
+      }
+    } catch (err) {
+      appendRecord({ service: project.name, stream: 'stderr', line: '历史日志加载失败: ' + err.message });
+    }
+  };
+  void reloadHistory();
+
+  // connect 建立一条到 compose 端点的 SSE，后端把项目下各服务容器 fan-in 后逐帧推送。
+  const connect = () => {
+    es?.close();
+    const token = ++session;
+    // tail=0：follow 流不重放历史，只推连接建立后的新日志；历史已由 fetch 负责，避免重复行。
+    es = new EventSource(eventSourceURL(
+      historyURL({ follow: '1', tail: '0', timestamps: showTS ? '1' : '0' })));
+    es.addEventListener('log', (e) => {
+      const rec = JSON.parse(e.data);
+      appendRecord(rec);
+    });
+    es.onerror = () => {
+      if (token !== session) return;
+      es.close();
+      es = null;
+      const follow = body.querySelector('#logFollow');
+      if (follow) follow.checked = false;
+      appendRecord({ service: project.name, stream: 'stderr', line: '日志连接已中断，重新勾选「跟随」可手动恢复' });
+    };
+  };
+  connect();
+
+  body.querySelector('#logClear').onclick = () => {
+    logBox.innerHTML = '';
+    keySet.clear();
+    oldestTs = null;
+    hasMoreOlder = true;
+    tailWindow = LOG_HISTORY_TAIL;
+    topHint.textContent = '向上滚动加载更早日志';
+    updateCount();
+  };
+  body.querySelector('#logSince').onchange = () => {
+    void reloadHistory();
+  };
+  body.querySelector('#logFollow').onchange = (e) => {
+    if (e.target.checked) connect();
+    else { es?.close(); es = null; }
+  };
+  // 切换时间戳只重渲染现有行，历史行 raw 自带 Docker 时间戳，可即时显隐；并让后续 SSE 行跟随新设置。
+  body.querySelector('#logTS').onchange = () => {
+    showTS = body.querySelector('#logTS').checked;
+    logBox.querySelectorAll('.log-line').forEach((d) => {
+      const { ts, content } = parseLogLine(d.dataset.raw);
+      renderLineContent(d, { service: d.dataset.svc }, ts, content);
+    });
+    applyFilter();
+    connect();
+  };
+  body.querySelector('#logWrap').onchange = (e) => {
+    logBox.classList.toggle('nowrap', !e.target.checked);
+  };
+  body.querySelector('#logDownload').onclick = async () => {
+    // 下载同样受当前时间窗口约束，导出后端按服务分节的纯文本；「全部」时不带 since。
+    const extra = { tail: '5000', download: '1' };
+    if (sinceIso) extra.since = sinceIso;
+    const resp = await fetch(eventSourceURL(historyURL(extra)));
+    downloadText(`${project.name}.log`, await resp.text());
+  };
 }
 
 // showResultModal 回显一次动作的命令原文与合并输出，失败时高亮错误段。
@@ -300,4 +691,335 @@ function showResultModal(title, result) {
     <h4 style="margin:14px 0 6px">输出</h4>
     <pre class="log-pre">${escapeHTML(result.output || result.error || '（无输出）')}</pre>`;
   openModal({ title, body, wide: true });
+}
+
+// MAX_COMPOSE_FILE_BYTES 与后端 maxComposeFileSize（1 MiB）保持一致，前端先拦一层避免无效上传。
+const MAX_COMPOSE_FILE_BYTES = 1024 * 1024;
+
+// fileEditorModal 面板内 YAML 编辑器：加载远端已有文件或新建，保存走「自动备份 + 原子替换 + 回读校验」。
+// onSaved 回调把保存路径回传给编排弹窗，自动并入 compose 文件列表。
+async function fileEditorModal(node, project, prefillPath, onSaved) {
+  const editor = document.createElement('div');
+  editor.innerHTML = `
+    <label class="field"><span>文件绝对路径<span class="hint">SSH 节点上的目标路径；不存在则新建，覆盖前自动生成 .bak.时间戳 备份</span></span>
+      <div class="editor-path-row">
+        <input id="fePath" class="mono" value="${escapeHTML(prefillPath || '')}" placeholder="/opt/app/docker-compose.yml" autocomplete="off"/>
+        <button class="btn btn-sm" id="feLoad" type="button">加载</button>
+      </div>
+    </label>
+    <label class="field" style="margin-bottom:0"><span>YAML 内容<span class="hint" id="feHint">纯文本编辑，保存后建议先执行「校验 config」再 up</span></span>
+      <textarea id="feContent" rows="20" class="mono yaml-editor" spellcheck="false"
+        placeholder="services:\n  web:\n    image: nginx:latest"></textarea>
+    </label>
+    <div id="feError" class="auth-error" hidden style="margin-top:12px"></div>`;
+
+  const footer = document.createElement('div');
+  footer.className = 'modal-footer-actions';
+  const cancelBtn = document.createElement('button');
+  cancelBtn.className = 'btn btn-sm';
+  cancelBtn.type = 'button';
+  cancelBtn.textContent = '取消';
+  const saveBtn = document.createElement('button');
+  saveBtn.className = 'btn btn-sm btn-primary';
+  saveBtn.type = 'button';
+  saveBtn.textContent = '保存到节点';
+  footer.append(cancelBtn, saveBtn);
+
+  const modal = openModal({ title: `YAML 编辑 · ${project.name}`, body: editor, wide: true, footer });
+  const pathInput = editor.querySelector('#fePath');
+  const contentBox = editor.querySelector('#feContent');
+  const hint = editor.querySelector('#feHint');
+  const errBox = editor.querySelector('#feError');
+  const showError = (msg) => {
+    errBox.textContent = msg;
+    errBox.hidden = false;
+  };
+
+  // 加载远端文件：不存在时不锁死，用户可直接编辑后作为新文件保存。
+  editor.querySelector('#feLoad').onclick = async () => {
+    errBox.hidden = true;
+    const p = pathInput.value.trim();
+    if (!p.startsWith('/')) {
+      showError('请先填写节点上的绝对路径（以 / 开头）');
+      return;
+    }
+    try {
+      const data = await api.get(`/nodes/${node.id}/compose/file?path=${encodeURIComponent(p)}`);
+      contentBox.value = data.content;
+      hint.textContent = `已加载远端文件，${data.size} 字节；直接保存会先备份原文件`;
+      toast('文件已加载', 'success');
+    } catch (err) {
+      showError(`加载失败：${err.message}。若文件不存在，可直接编辑后作为新文件保存`);
+    }
+  };
+
+  // 保存：前端绝对路径/非空/大小三重校验，确认后下发；成功展示备份路径并回传编排弹窗。
+  saveBtn.onclick = async () => {
+    errBox.hidden = true;
+    const p = pathInput.value.trim();
+    const content = contentBox.value;
+    if (!p.startsWith('/')) {
+      showError('文件路径必须是节点上的绝对路径（以 / 开头）');
+      return;
+    }
+    if (!content.trim()) {
+      showError('YAML 内容不能为空');
+      return;
+    }
+    const bytes = new TextEncoder().encode(content).length;
+    if (bytes > MAX_COMPOSE_FILE_BYTES) {
+      showError(`文件 ${bytes} 字节超过 1 MiB 上限，请精简后再保存`);
+      return;
+    }
+    const confirmed = await confirmDialog({
+      title: '保存 compose 文件',
+      content: `将写入节点「${node.name}」：${p}\n覆盖已有文件前自动备份（同目录 .bak.时间戳），写入后回读校验，失败自动回滚。`,
+      confirmText: '保存',
+    });
+    if (!confirmed) return;
+
+    saveBtn.disabled = true;
+    try {
+      const result = await api.post(`/nodes/${node.id}/compose/file`, { path: p, content });
+      const backupNote = result.backup_path
+        ? `\n备份文件：${result.backup_path}`
+        : '\n新文件，无备份';
+      showResultModal(`保存成功 · ${p}`, {
+        success: true,
+        command: result.created ? '新建文件' : '覆盖文件（已备份）',
+        output: `路径：${result.path}\n大小：${result.size} 字节${backupNote}\n\n下一步可在编排弹窗执行「校验 config」或 up。`,
+      });
+      toast('文件已保存到节点', 'success');
+      if (typeof onSaved === 'function') onSaved(p);
+      modal.close();
+    } catch (err) {
+      showError(err.message);
+      saveBtn.disabled = false;
+    }
+  };
+
+  cancelBtn.onclick = () => modal.close();
+}
+
+// parentDir/baseName/joinPath 是 POSIX 路径的纯前端处理，仅用于目录导航与默认项目名，
+// 安全边界仍在后端 validateComposePath。
+function parentDir(p) {
+  if (!p || p === '/') return '/';
+  const trimmed = p.replace(/\/+$/, '');
+  const idx = trimmed.lastIndexOf('/');
+  return idx <= 0 ? '/' : trimmed.slice(0, idx);
+}
+function baseName(p) {
+  if (!p || p === '/') return '';
+  const trimmed = p.replace(/\/+$/, '');
+  const idx = trimmed.lastIndexOf('/');
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+function isYamlName(name) {
+  return /\.ya?ml$/i.test(name);
+}
+function isEnvName(name) {
+  return /^\.env(\.|$)/i.test(name);
+}
+
+// newProjectWizard 新建编排项目向导（仅 SSH 节点，按钮已按能力置灰）：
+// 指定目录 → 加载该目录一层条目 → 选择/新建 compose 文件与可选 .env → 编辑 → 进入编排。
+async function newProjectWizard(node) {
+  // 向导内可变状态：当前目录、选中的 compose/.env 绝对路径、项目名是否被手动改过。
+  const state = { dir: '', composePath: '', envPath: '', nameTouched: false };
+
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <label class="field"><span>编排目录<span class="hint">节点上的绝对路径；面板会列举该目录下的文件与子目录（不递归）</span></span>
+      <div class="editor-path-row">
+        <input id="wzDir" class="mono" placeholder="/home/kouleen/docker-compose/myapp" autocomplete="off"/>
+        <button class="btn btn-sm btn-primary" id="wzLoad" type="button">加载目录</button>
+      </div>
+    </label>
+    <div class="wz-nav">
+      <button class="btn btn-sm" id="wzUp" type="button" disabled>⬆ 上级目录</button>
+      <span class="hint mono" id="wzCur">未加载</span>
+    </div>
+    <div id="wzEntries" class="wz-entries"><div class="empty">填写目录后点击「加载目录」</div></div>
+    <label class="field"><span>Compose 文件 *<span class="hint">可点选目录中的 .yml/.yaml，也可直接填写一个待新建的绝对路径</span></span>
+      <input id="wzCompose" class="mono" placeholder="/home/kouleen/docker-compose/myapp/docker-compose.yml" autocomplete="off"/></label>
+    <label class="field"><span>.env 文件（可选）<span class="hint">点选目录中的 .env* 或填写待新建路径；留空则编排不加载环境文件</span></span>
+      <div class="editor-path-row">
+        <input id="wzEnv" class="mono" placeholder="/home/kouleen/docker-compose/myapp/.env（可留空）" autocomplete="off"/>
+        <button class="btn btn-sm" id="wzClearEnv" type="button">清除</button>
+      </div>
+    </label>
+    <label class="field" style="margin-bottom:0"><span>项目名（-p，可选）<span class="hint">默认取目录名</span></span>
+      <input id="wzName" class="mono" placeholder="默认取目录名" autocomplete="off"/></label>
+    <div id="wzError" class="auth-error" hidden style="margin-top:12px"></div>`;
+
+  const footer = document.createElement('div');
+  footer.className = 'modal-footer-actions';
+  const editComposeBtn = document.createElement('button');
+  editComposeBtn.className = 'btn btn-sm';
+  editComposeBtn.type = 'button';
+  editComposeBtn.textContent = '✎ 编辑 compose 文件';
+  const editEnvBtn = document.createElement('button');
+  editEnvBtn.className = 'btn btn-sm';
+  editEnvBtn.type = 'button';
+  editEnvBtn.textContent = '✎ 编辑 .env';
+  const enterBtn = document.createElement('button');
+  enterBtn.className = 'btn btn-sm btn-primary';
+  enterBtn.type = 'button';
+  enterBtn.textContent = '进入编排 →';
+  footer.append(editComposeBtn, editEnvBtn, enterBtn);
+
+  const modal = openModal({ title: '新建编排项目', body, wide: true, footer });
+  const $ = (sel) => body.querySelector(sel);
+  const showError = (msg) => {
+    const box = $('#wzError');
+    box.textContent = msg;
+    box.hidden = false;
+  };
+  const clearError = () => { $('#wzError').hidden = true; };
+
+  // renderEntries 渲染一层目录：目录在前（整行点击进入），文件在后（点击设为 compose，可单独设为 .env）。
+  const renderEntries = (entries) => {
+    const box = $('#wzEntries');
+    if (!entries.length) {
+      box.innerHTML = '<div class="empty">该目录为空，可直接在下方填写待新建的文件路径</div>';
+      return;
+    }
+    const dirs = entries.filter((e) => e.is_dir);
+    const files = entries.filter((e) => !e.is_dir);
+    const row = (e) => {
+      const selectedCompose = state.composePath === e.path;
+      const selectedEnv = state.envPath === e.path;
+      if (e.is_dir) {
+        return `<div class="wz-entry wz-dir" data-dir="${escapeHTML(e.path)}" role="button" tabindex="0">
+            <span class="wz-icon">📁</span><span class="mono">${escapeHTML(e.name)}/</span></div>`;
+      }
+      const tag = isYamlName(e.name) ? '<span class="wz-tag">compose</span>'
+        : isEnvName(e.name) ? '<span class="wz-tag env">env</span>' : '';
+      return `<div class="wz-entry ${selectedCompose ? 'sel' : ''}" data-file="${escapeHTML(e.path)}" role="button" tabindex="0">
+          <span class="wz-icon">📄</span>
+          <span class="mono wz-fname">${escapeHTML(e.name)}</span>${tag}
+          ${selectedEnv ? '<span class="wz-tag env">已选 .env</span>' : '<button class="btn btn-sm wz-setenv" type="button">设为 .env</button>'}
+          ${selectedCompose ? '<span class="wz-tag">已选 compose</span>' : ''}
+        </div>`;
+    };
+    box.innerHTML = `<div class="wz-list">${dirs.map(row).join('')}${files.map(row).join('')}</div>`;
+
+    // 目录整行点击进入。
+    box.querySelectorAll('.wz-dir').forEach((el) => {
+      const go = () => loadDir(el.dataset.dir);
+      el.onclick = go;
+      el.onkeydown = (ev) => { if (ev.key === 'Enter') go(); };
+    });
+    // 文件整行点击设为 compose。
+    box.querySelectorAll('[data-file]').forEach((el) => {
+      const pick = () => {
+        state.composePath = el.dataset.file;
+        $('#wzCompose').value = state.composePath;
+        clearError();
+        renderEntries(entries);
+      };
+      el.onclick = (ev) => {
+        if (ev.target.closest('.wz-setenv')) return; // .env 按钮单独处理，不触发 compose 选择
+        pick();
+      };
+      el.onkeydown = (ev) => { if (ev.key === 'Enter') pick(); };
+    });
+    // 单独的「设为 .env」按钮。
+    box.querySelectorAll('.wz-setenv').forEach((btn) => {
+      btn.onclick = (ev) => {
+        ev.stopPropagation();
+        state.envPath = btn.closest('.wz-entry').dataset.file;
+        $('#wzEnv').value = state.envPath;
+        clearError();
+        renderEntries(entries);
+      };
+    });
+  };
+
+  // loadDir 调后端列举目录；失败（目录不存在/无权限）在条目区内提示，不关闭向导。
+  const loadDir = async (dir) => {
+    const target = (dir || $('#wzDir').value).trim();
+    if (!target.startsWith('/')) {
+      showError('目录必须是节点上的绝对路径（以 / 开头）');
+      return;
+    }
+    clearError();
+    state.dir = target.replace(/\/+$/, '') || '/';
+    $('#wzDir').value = state.dir;
+    $('#wzCur').textContent = state.dir;
+    $('#wzUp').disabled = state.dir === '/';
+    $('#wzEntries').innerHTML = '<div class="loading">加载中…</div>';
+    try {
+      const entries = await api.get(`/nodes/${node.id}/compose/dir?path=${encodeURIComponent(state.dir)}`);
+      // 用户未手动改过项目名时，用目录名作为默认 -p。
+      if (!state.nameTouched) $('#wzName').value = baseName(state.dir);
+      renderEntries(entries || []);
+    } catch (err) {
+      $('#wzEntries').innerHTML = `<div class="empty">目录加载失败：${escapeHTML(err.message)}</div>`;
+    }
+  };
+
+  $('#wzLoad').onclick = () => loadDir();
+  $('#wzDir').onkeydown = (ev) => { if (ev.key === 'Enter') loadDir(); };
+  $('#wzUp').onclick = () => loadDir(parentDir(state.dir));
+
+  // 手动编辑选择框时同步状态，保证「直接填新文件路径」与「点选」两条路径一致。
+  $('#wzCompose').oninput = (ev) => { state.composePath = ev.target.value.trim(); };
+  $('#wzEnv').oninput = (ev) => { state.envPath = ev.target.value.trim(); };
+  $('#wzName').oninput = () => { state.nameTouched = true; };
+  $('#wzClearEnv').onclick = () => {
+    state.envPath = '';
+    $('#wzEnv').value = '';
+  };
+
+  // 打开编辑器前的统一绝对路径校验。
+  const requireAbs = (path, label) => {
+    if (!path || !path.startsWith('/')) {
+      showError(`请先选择或填写${label}的节点绝对路径（以 / 开头）`);
+      return false;
+    }
+    return true;
+  };
+
+  // 编辑 compose：复用安全写入（备份+原子替换+回读），保存后回填选择框。
+  editComposeBtn.onclick = () => {
+    const p = $('#wzCompose').value.trim();
+    if (!requireAbs(p, 'compose 文件')) return;
+    const draft = { name: $('#wzName').value.trim() || baseName(state.dir) || 'new-project' };
+    fileEditorModal(node, draft, p, (savedPath) => {
+      state.composePath = savedPath;
+      $('#wzCompose').value = savedPath;
+    });
+  };
+
+  // 编辑 .env：未填路径时给出明确提示，不允许用空路径打开编辑器。
+  editEnvBtn.onclick = () => {
+    const p = $('#wzEnv').value.trim();
+    if (!requireAbs(p, '.env 文件')) return;
+    const draft = { name: $('#wzName').value.trim() || baseName(state.dir) || 'new-project' };
+    fileEditorModal(node, draft, p, (savedPath) => {
+      state.envPath = savedPath;
+      $('#wzEnv').value = savedPath;
+    });
+  };
+
+  // 进入编排：构造一个不落库的临时 project 对象交给既有编排弹窗，env 走第三参透传。
+  enterBtn.onclick = () => {
+    const composePath = $('#wzCompose').value.trim();
+    const envPath = $('#wzEnv').value.trim();
+    if (!requireAbs(composePath, 'compose 文件')) return;
+    if (envPath && !envPath.startsWith('/')) {
+      showError('.env 文件必须是绝对路径，或清空该输入框');
+      return;
+    }
+    const name = $('#wzName').value.trim() || baseName(state.dir) || 'new-project';
+    const draft = {
+      name,
+      working_dir: state.dir || parentDir(composePath),
+      config_files: [composePath],
+    };
+    modal.close();
+    orchestrateModal(node, draft, envPath);
+  };
 }

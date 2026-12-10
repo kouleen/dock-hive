@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
@@ -26,6 +27,46 @@ type PullMessage struct {
 type PruneResult struct {
 	Deleted        []image.DeleteResponse `json:"deleted"`
 	SpaceReclaimed uint64                 `json:"space_reclaimed"`
+}
+
+// ImageUpdateResult 一次「更新镜像」（按原引用重新拉取）的结果。
+// Changed 表示标签指向的镜像 ID 确实发生了变化；false 即远端无新版本（already up to date）。
+type ImageUpdateResult struct {
+	Reference     string `json:"reference"`
+	Changed       bool   `json:"changed"`
+	AlreadyLatest bool   `json:"already_latest"`
+	OldID         string `json:"old_id"`
+	NewID         string `json:"new_id"`
+	OldShortID    string `json:"old_short_id"`
+	NewShortID    string `json:"new_short_id"`
+}
+
+// noneImageTag 悬空镜像的占位标签，Docker 对无 tag 镜像统一展示为 <none>:<none>。
+const noneImageTag = "<none>:<none>"
+
+// validateUpdateReference 校验「更新镜像」的引用：
+// 空引用与悬空占位标签不可拉取；digest 锚定引用（repo@sha256:...）内容不可变，
+// 「更新」对其没有语义，一并拒绝，引导用户改用可变 tag。
+func validateUpdateReference(ref string) error {
+	if ref == "" {
+		return errors.New("镜像名不能为空")
+	}
+	if ref == noneImageTag {
+		return errors.New("悬空镜像（<none>）没有可拉取的仓库标签，无法更新")
+	}
+	if strings.Contains(ref, "@") {
+		return errors.New("digest 锚定引用内容不可变，不存在更新语义；请改用可变 tag（如 app:latest）")
+	}
+	return nil
+}
+
+// shortImageID 把 sha256:xxxx 完整 ID 压缩为 12 位短 ID，供结果展示与审计使用。
+func shortImageID(id string) string {
+	short := strings.TrimPrefix(id, "sha256:")
+	if len(short) > 12 {
+		return short[:12]
+	}
+	return short
 }
 
 // ListImages 返回节点镜像列表。
@@ -61,13 +102,20 @@ func (s *Service) PullImage(ctx context.Context, n *model.Node, ref string, onPr
 	if ref == "" {
 		return errors.New("镜像名不能为空")
 	}
+	err := s.streamImagePull(ctx, n, ref, onProgress)
+	s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.pull", "", err)
+	return err
+}
+
+// streamImagePull 拉取镜像的无审计内核：建立 Docker 拉取流并逐行解析 JSON 进度。
+// 审计由上层 PullImage / UpdateImage 各自记录，避免一次更新写出两条审计。
+func (s *Service) streamImagePull(ctx context.Context, n *model.Node, ref string, onProgress func(PullMessage)) error {
 	cli, err := s.manager.Get(ctx, n)
 	if err != nil {
 		return err
 	}
 	rc, err := cli.ImagePull(ctx, ref, image.PullOptions{})
 	if err != nil {
-		s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.pull", "", err)
 		return err
 	}
 	defer rc.Close()
@@ -97,8 +145,56 @@ func (s *Service) PullImage(ctx context.Context, n *model.Node, ref string, onPr
 	if pullErr == nil {
 		pullErr = ctx.Err()
 	}
-	s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.pull", "", pullErr)
 	return pullErr
+}
+
+// UpdateImage 按镜像原有引用重新拉取以更新到仓库最新版本，并通过更新前后两次 inspect
+// 的镜像 ID 对比判定是否真的发生变化：
+//   - 远端无新版本时 Docker 直接返回 up-to-date，前后 ID 相同 → AlreadyLatest=true；
+//   - 标签被移到新镜像时 ID 变化 → Changed=true，旧镜像变为悬空（<none>）但不会被自动删除；
+//   - 已在运行的容器仍持有旧镜像，必须重建容器才会切换到新版本（面板只做拉取，不代用户重建）。
+func (s *Service) UpdateImage(ctx context.Context, n *model.Node, ref string, onProgress func(PullMessage)) (*ImageUpdateResult, error) {
+	if err := validateUpdateReference(ref); err != nil {
+		return nil, err
+	}
+	cli, err := s.manager.Get(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+
+	// 更新前基线：镜像来自列表，正常必然可 inspect；失败则不发起拉取，避免无基线可比。
+	before, err := cli.ImageInspect(ctx, ref)
+	if err != nil {
+		s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.update", "baseline=inspect-failed", err)
+		return nil, fmt.Errorf("建立更新前镜像基线失败: %w", err)
+	}
+
+	pullErr := s.streamImagePull(ctx, n, ref, onProgress)
+	if pullErr != nil {
+		s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.update",
+			fmt.Sprintf("old=%s", shortImageID(before.ID)), pullErr)
+		return nil, pullErr
+	}
+
+	after, err := cli.ImageInspect(ctx, ref)
+	if err != nil {
+		s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.update",
+			fmt.Sprintf("old=%s verify=inspect-failed", shortImageID(before.ID)), err)
+		return nil, fmt.Errorf("拉取成功但回读镜像失败: %w", err)
+	}
+
+	result := &ImageUpdateResult{
+		Reference:     ref,
+		OldID:         before.ID,
+		NewID:         after.ID,
+		OldShortID:    shortImageID(before.ID),
+		NewShortID:    shortImageID(after.ID),
+		Changed:       before.ID != after.ID,
+		AlreadyLatest: before.ID == after.ID,
+	}
+	s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.update",
+		fmt.Sprintf("changed=%v old=%s new=%s", result.Changed, result.OldShortID, result.NewShortID), nil)
+	return result, nil
 }
 
 // RemoveImage 删除镜像；force=true 时强制删除（含运行中容器引用）。
