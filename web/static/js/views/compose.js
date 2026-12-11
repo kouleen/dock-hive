@@ -528,10 +528,12 @@ async function servicesModal(node, project) {
   }
 }
 
-// 日志历史/翻页/DOM 上限常量，与容器日志查看器保持同一量级，避免两类日志体验不一致。
-const LOG_HISTORY_TAIL = 10;
+// 日志历史/翻页/DOM 上限常量，与单容器日志查看器保持同一量级，避免两类日志体验不一致。
+// 统一分页页大小：任何时间条件首屏最新 PAGE 行、向上滚动每次补 PAGE 行（后端截尾或递增 tail）。
 const LOG_HISTORY_PAGE = 50;
 const LOG_MAX_LINES = 5000;
+// 关键词上下文行（匹配前/后/上下）允许填写的最大行数，与单容器日志同一上限。
+const LOG_MAX_CONTEXT_LINES = 500;
 
 // 服务标签配色板：按服务名哈希稳定取色，同一服务在弹窗生命周期内颜色不变，便于在多服务混排中区分来源。
 const SVC_PALETTE = ['#2563eb', '#0891b2', '#7c3aed', '#059669', '#d97706', '#dc2626', '#db2777', '#4f46e5'];
@@ -548,13 +550,6 @@ async function logsModal(node, project) {
   body.innerHTML = `
     <div class="log-toolbar">
       <input id="logSearch" placeholder="关键词过滤…"/>
-      <select id="logSince" title="按时间范围过滤">
-        <option value="30" selected>最近30分钟</option>
-        <option value="60">最近1小时</option>
-        <option value="180">最近3小时</option>
-        <option value="360">最近6小时</option>
-        <option value="all">全部</option>
-      </select>
       <label class="switch">
         <input type="checkbox" id="logFollow" checked/>
         <span class="track"></span><span class="switch-label">跟随</span>
@@ -570,6 +565,32 @@ async function logsModal(node, project) {
       <button class="btn btn-sm" id="logClear">清屏</button>
       <button class="btn btn-sm" id="logDownload">下载</button>
       <span class="muted" id="logCount" style="font-size:12px;margin-left:auto"></span>
+    </div>
+    <div class="log-filter-row">
+      <span class="lf-group">
+        <span class="lf-label">时间范围</span>
+        <select id="logSince" title="按时间范围过滤">
+          <option value="30" selected>最近30分钟</option>
+          <option value="60">最近1小时</option>
+          <option value="180">最近3小时</option>
+          <option value="360">最近6小时</option>
+          <option value="all">全部</option>
+          <option value="custom">自定义范围</option>
+        </select>
+        <div class="log-custom-range" id="logCustomRange" hidden>
+          <input type="datetime-local" id="logStart" step="1" title="开始时间（含）"/>
+          <span class="muted">至</span>
+          <input type="datetime-local" id="logEnd" step="1" title="结束时间（不含）"/>
+          <button class="btn btn-sm btn-primary" id="logRangeApply" type="button">查询</button>
+        </div>
+      </span>
+      <span class="lf-group" id="logCtxGroup" title="填写关键词后才可用：围绕每个匹配行额外展示相邻日志">
+        <span class="lf-label">上下文行</span>
+        <label class="lf-radio"><input type="radio" name="logCtxMode" value="before"/>匹配前</label>
+        <label class="lf-radio"><input type="radio" name="logCtxMode" value="after"/>匹配后</label>
+        <label class="lf-radio"><input type="radio" name="logCtxMode" value="around" checked/>上下各</label>
+        <label class="lf-num"><input type="number" id="logCtxN" min="0" max="500" step="1" value="0" inputmode="numeric" title="额外展示的相邻日志行数，0 表示不扩展"/>行</label>
+      </span>
     </div>
     <div class="log-wrap">
       <div class="log-top-hint" id="logTopHint">向上滚动加载更早日志</div>
@@ -604,13 +625,54 @@ async function logsModal(node, project) {
   let loadingOlder = false;
   let autoFollow = true;
   let showTS = body.querySelector('#logTS').checked;
-  let tailWindow = LOG_HISTORY_TAIL;
+  // 「全部」模式（无时间窗）专用：Docker tail 无 offset 能力，翻页只能递增 tail 窗口；
+  // 时间窗模式不用它，改走后端 limit 截尾（与单容器日志同构）。
+  let tailWindow = LOG_HISTORY_PAGE;
   let sinceIso = '';
+  let untilIso = '';
+  // windowedMode=true 表示查询带 since/until 时间窗（预设窗口或自定义范围）：发 tail=all 由 daemon
+  // 全量时间过滤、后端聚合数组截尾最后 PAGE 行，until 游标翻页每页恒定 PAGE 行；该模式同样支持向上翻页。
+  let windowedMode = false;
   let reloadSeq = 0;
 
-  const readSinceIso = () => {
-    const mins = Number(body.querySelector('#logSince').value);
-    return Number.isFinite(mins) && mins > 0 ? new Date(Date.now() - mins * 60000).toISOString() : '';
+  // toLocalInputValue 把 Date 转为 datetime-local 控件值（本地时区，精确到秒）。
+  const toLocalInputValue = (d) => {
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  };
+  // toLocalRFC3339 输出带本地时区偏移的 RFC3339（如 2026-12-10T00:08:13+08:00），
+  // 完整保留用户所选的墙钟时间，不再像 toISOString() 那样强制换算成 UTC「退 8 小时」。
+  // 偏移量取自浏览器时区，故与 UTC 版表示同一时刻，Docker/Go 按 RFC3339 解析偏移，查询语义完全不变。
+  const toLocalRFC3339 = (d) => {
+    const p = (n) => String(n).padStart(2, '0');
+    const offMin = -d.getTimezoneOffset(); // UTC+8 时为 480
+    const sign = offMin >= 0 ? '+' : '-';
+    const abs = Math.abs(offMin);
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}${sign}${p(Math.floor(abs / 60))}:${p(abs % 60)}`;
+  };
+  // readRange 是唯一的查询参数构造入口：预设窗口返回 {since, until:''}，自定义范围返回起止时间；
+  // 首屏、翻页、下载都复用它，避免各入口拼参不一致。
+  const readRange = () => {
+    if (body.querySelector('#logSince').value !== 'custom') {
+      const mins = Number(body.querySelector('#logSince').value);
+      return {
+        since: Number.isFinite(mins) && mins > 0 ? toLocalRFC3339(new Date(Date.now() - mins * 60000)) : '',
+        until: '',
+      };
+    }
+    const startRaw = body.querySelector('#logStart').value;
+    const endRaw = body.querySelector('#logEnd').value;
+    if (!startRaw && !endRaw) return { error: '请至少填写开始或结束时间' };
+    const start = startRaw ? new Date(startRaw) : null;
+    const end = endRaw ? new Date(endRaw) : null;
+    if ((start && Number.isNaN(start.getTime())) || (end && Number.isNaN(end.getTime()))) {
+      return { error: '时间格式无效，请重新选择' };
+    }
+    if (start && end && start >= end) return { error: '开始时间必须早于结束时间' };
+    return {
+      since: start ? toLocalRFC3339(start) : '',
+      until: end ? toLocalRFC3339(end) : '',
+    };
   };
   const isPinnedToBottom = () =>
     logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 8;
@@ -657,21 +719,71 @@ async function logsModal(node, project) {
     }
   };
 
+  // readContextN 把单选模式 + 单个行数换算成 {before, after} 半径：
+  // before=只取匹配行之前 N 行（grep -B），after=只取之后 N 行（grep -A），around=上下各 N（grep -C）。
+  // 空值/负数归零，硬上限 LOG_MAX_CONTEXT_LINES 防极端输入；模式互斥，不再有多框叠加歧义。
+  const readContextN = () => {
+    const raw = Math.floor(Number(body.querySelector('#logCtxN').value));
+    const n = Number.isFinite(raw) && raw > 0 ? Math.min(raw, LOG_MAX_CONTEXT_LINES) : 0;
+    const mode = body.querySelector('input[name="logCtxMode"]:checked')?.value || 'around';
+    if (mode === 'before') return { before: n, after: 0 };
+    if (mode === 'after') return { before: 0, after: n };
+    return { before: n, after: n };
+  };
+  // syncContextState：上下文控件仅在有关键词时可用；无关键词整体禁用并变灰，从交互上拦住无效配置。
+  const syncContextState = (hasKw) => {
+    const group = body.querySelector('#logCtxGroup');
+    group.classList.toggle('is-disabled', !hasKw);
+    group.querySelectorAll('input').forEach((el) => { el.disabled = !hasKw; });
+  };
+  // 无关键词全部展示；有关键词时先标记命中行，再按所选方向/行数扩张可见区间：
+  // 命中行 .match 高亮，仅因上下文可见的相邻行 .ctx 弱化，其余 .hide；计数文案随上下文状态切换。
   const applyFilter = () => {
     const kw = body.querySelector('#logSearch').value.trim().toLowerCase();
-    let visible = 0;
-    logBox.querySelectorAll('.log-line').forEach((line) => {
-      const hidden = !!kw && !line.dataset.raw.toLowerCase().includes(kw);
-      line.classList.toggle('hide', hidden);
-      if (!hidden) visible++;
+    const lines = Array.from(logBox.querySelectorAll('.log-line'));
+    const total = lines.length;
+    const countEl = body.querySelector('#logCount');
+    syncContextState(!!kw);
+    if (!kw) {
+      lines.forEach((line) => line.classList.remove('hide', 'match', 'ctx'));
+      countEl.textContent = `${total} 行`;
+      return;
+    }
+    const { before, after } = readContextN();
+    const hit = new Uint8Array(total);
+    let matchCount = 0;
+    lines.forEach((line, i) => {
+      if (line.dataset.raw.toLowerCase().includes(kw)) {
+        hit[i] = 1;
+        matchCount++;
+      }
     });
-    const total = logBox.childElementCount;
-    body.querySelector('#logCount').textContent = kw
-      ? `匹配 ${visible} / 共 ${total} 行`
-      : `${total} 行`;
+    // 以命中行为中心按上下文半径扩张可见区间，相邻命中的窗口自然合并去重。
+    const visible = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      if (!hit[i]) continue;
+      const lo = Math.max(0, i - before);
+      const hi = Math.min(total - 1, i + after);
+      for (let j = lo; j <= hi; j++) visible[j] = 1;
+    }
+    let shown = 0;
+    lines.forEach((line, i) => {
+      const isShown = visible[i] === 1;
+      line.classList.toggle('hide', !isShown);
+      line.classList.toggle('match', isShown && hit[i] === 1);
+      line.classList.toggle('ctx', isShown && hit[i] === 0);
+      if (isShown) shown++;
+    });
+    countEl.textContent = before || after
+      ? `匹配 ${matchCount} / 显示 ${shown} / 共 ${total} 行`
+      : `匹配 ${matchCount} / 共 ${total} 行`;
   };
   const updateCount = () => applyFilter();
   body.querySelector('#logSearch').oninput = applyFilter;
+  body.querySelector('#logCtxN').oninput = applyFilter;
+  body.querySelectorAll('input[name="logCtxMode"]').forEach((el) => { el.onchange = applyFilter; });
+  // 弹窗初始无关键词，上下文控件先置为禁用态，避免首帧可点。
+  syncContextState(false);
 
   // appendRecord 追加一行（首屏历史 + SSE 实时），ANSI 码在此统一剥离。
   const appendRecord = (rec) => {
@@ -721,21 +833,34 @@ async function logsModal(node, project) {
     return `/nodes/${node.id}/compose/logs?project=${projectQ}&${q.toString()}`;
   };
 
-  // loadOlder 以全局最旧时间戳为 until，让每个服务容器返回该时刻之前的日志，窗口逐页递增。
+  // loadOlder 以全局最旧时间戳为 until，让每个服务容器返回该时刻之前的日志，头部插入。
+  // 时间窗模式：tail=all + limit=PAGE，后端聚合后截尾恒定一页；全部模式：递增 tailWindow。
   const loadOlder = async () => {
     if (loadingOlder || !hasMoreOlder) return;
     if (!oldestTs) { markNoMore('该日志无时间戳，不支持向前翻页'); return; }
     loadingOlder = true;
     const token = reloadSeq;
     topHint.textContent = '加载更早日志…';
-    tailWindow += LOG_HISTORY_PAGE;
+    if (!windowedMode) tailWindow += LOG_HISTORY_PAGE;
     try {
-      const extra = { tail: String(tailWindow), until: oldestTs };
+      const extra = { until: oldestTs };
+      if (windowedMode) {
+        extra.tail = 'all';
+        extra.limit = String(LOG_HISTORY_PAGE);
+      } else {
+        extra.tail = String(tailWindow);
+      }
       if (sinceIso) extra.since = sinceIso;
       const data = await api.get(historyURL(extra));
       if (token !== reloadSeq) return;
-      const added = prependRecords(data.lines || []);
+      const records = data.lines || [];
+      const added = prependRecords(records);
       if (added === 0) {
+        markNoMore(sinceIso ? '已到时间范围起点' : '已到最早日志');
+        return;
+      }
+      // 后端截尾模式返回不足一页即窗口耗尽；递增 tail 模式以零新增为到顶判据。
+      if (windowedMode && records.length < LOG_HISTORY_PAGE) {
         markNoMore(sinceIso ? '已到时间范围起点' : '已到最早日志');
         return;
       }
@@ -745,7 +870,7 @@ async function logsModal(node, project) {
         await loadOlder();
       }
     } catch (err) {
-      tailWindow -= LOG_HISTORY_PAGE;
+      if (!windowedMode) tailWindow -= LOG_HISTORY_PAGE;
       topHint.textContent = '更早日志加载失败：' + err.message;
     } finally {
       loadingOlder = false;
@@ -769,18 +894,34 @@ async function logsModal(node, project) {
   };
 
   const reloadHistory = async () => {
+    const range = readRange();
+    if (range.error) {
+      toast(range.error, 'error');
+      return;
+    }
     const token = ++reloadSeq;
     logBox.innerHTML = '';
     keySet.clear();
     oldestTs = null;
     hasMoreOlder = true;
-    tailWindow = LOG_HISTORY_TAIL;
-    sinceIso = readSinceIso();
+    tailWindow = LOG_HISTORY_PAGE;
+    sinceIso = range.since;
+    untilIso = range.until;
+    // 任一侧带时间边界即走后端 limit 截尾分页；两侧皆空（「全部」）走文件尾部 tail 递增。
+    windowedMode = !!(sinceIso || untilIso);
     topHint.textContent = '向上滚动加载更早日志';
     updateCount();
     try {
-      const extra = { tail: String(LOG_HISTORY_TAIL) };
+      const extra = {};
+      if (windowedMode) {
+        // tail=all 让各服务容器全量时间过滤，limit 由后端聚合后截尾为最新 PAGE 行。
+        extra.tail = 'all';
+        extra.limit = String(LOG_HISTORY_PAGE);
+      } else {
+        extra.tail = String(LOG_HISTORY_PAGE);
+      }
       if (sinceIso) extra.since = sinceIso;
+      if (untilIso) extra.until = untilIso;
       const data = await api.get(historyURL(extra));
       if (token !== reloadSeq) return;
       const records = data.lines || [];
@@ -789,8 +930,13 @@ async function logsModal(node, project) {
         const { ts } = parseLogLine(stripAnsi(rec.line));
         if (ts) { oldestTs = ts; break; }
       }
-      if (!oldestTs) {
-        markNoMore(records.length === 0 ? (sinceIso ? '该时间范围内暂无日志' : '暂无日志') : '该日志无时间戳，不支持向前翻页');
+      if (records.length === 0) {
+        markNoMore(sinceIso ? '该时间范围内暂无日志' : '暂无日志');
+      } else if (windowedMode && records.length < LOG_HISTORY_PAGE) {
+        // 后端截尾不足一页：窗口内日志总共不足 PAGE 行，已全部在首屏。
+        markNoMore(sinceIso ? '已到时间范围起点' : '已到最早日志');
+      } else if (!oldestTs) {
+        markNoMore('该日志无时间戳，不支持向前翻页');
       } else if (hasMoreOlder && logBox.scrollHeight <= logBox.clientHeight + 40) {
         void loadOlder();
       }
@@ -827,11 +973,32 @@ async function logsModal(node, project) {
     keySet.clear();
     oldestTs = null;
     hasMoreOlder = true;
-    tailWindow = LOG_HISTORY_TAIL;
+    tailWindow = LOG_HISTORY_PAGE;
     topHint.textContent = '向上滚动加载更早日志';
     updateCount();
   };
-  body.querySelector('#logSince').onchange = () => {
+  const rangePanel = body.querySelector('#logCustomRange');
+  const startInput = body.querySelector('#logStart');
+  const endInput = body.querySelector('#logEnd');
+  // 切换时间范围：预设项立即重拉；自定义项只展开时间面板并预填「近 30 分钟」，等点查询再拉，避免空值请求。
+  body.querySelector('#logSince').onchange = (e) => {
+    const custom = e.target.value === 'custom';
+    rangePanel.hidden = !custom;
+    if (custom) {
+      if (!startInput.value) startInput.value = toLocalInputValue(new Date(Date.now() - 30 * 60000));
+      if (!endInput.value) endInput.value = toLocalInputValue(new Date());
+      return;
+    }
+    void reloadHistory();
+  };
+  // 应用自定义范围：历史窗口与实时跟随语义互斥，自动关闭 follow，避免窗口外的新日志混进历史视图。
+  body.querySelector('#logRangeApply').onclick = () => {
+    const follow = body.querySelector('#logFollow');
+    if (follow.checked) {
+      follow.checked = false;
+      es?.close();
+      es = null;
+    }
     void reloadHistory();
   };
   body.querySelector('#logFollow').onchange = (e) => {
@@ -852,9 +1019,11 @@ async function logsModal(node, project) {
     logBox.classList.toggle('nowrap', !e.target.checked);
   };
   body.querySelector('#logDownload').onclick = async () => {
-    // 下载同样受当前时间窗口约束，导出后端按服务分节的纯文本；「全部」时不带 since。
-    const extra = { tail: '5000', download: '1' };
+    // 下载同样受当前时间窗口约束，导出后端按服务分节的纯文本；「全部」时不带 since/until。
+    // 时间窗 tail=all 导出全量、全部模式维持 5000 行上限；不带 limit，分页截尾不影响导出。
+    const extra = { tail: windowedMode ? 'all' : '5000', download: '1' };
     if (sinceIso) extra.since = sinceIso;
+    if (untilIso) extra.until = untilIso;
     const resp = await fetch(eventSourceURL(historyURL(extra)));
     downloadText(`${project.name}.log`, await resp.text());
   };

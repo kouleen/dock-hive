@@ -21,13 +21,13 @@ export function stripAnsi(text) {
   return text.replace(ANSI_PATTERN, '');
 }
 
-// 打开日志时默认回看的历史行数：只取尾部少量行，避免大日志容器首屏拉取过多内容
-// 被反向代理判定超时/重置而打不开。历史与实时流职责分离（见 openLogs）。
-const HISTORY_TAIL = 10;
-// 向上滚动时每次向 Docker 拉取的更早日志行数（until 游标分页）。
+// 历史日志统一分页页大小：任何时间条件下首屏都取最新 PAGE 行，向上滚动每次再补 PAGE 行。
+// 时间窗模式由后端环形缓冲截尾保证恒定页大小；「全部」模式用递增 tail 模拟同等观感。
 const HISTORY_PAGE = 50;
 // 日志 DOM 节点硬上限，防止长时间停留或频繁翻页导致节点无限膨胀拖慢页面。
 const MAX_LOG_LINES = 5000;
+// 关键词上下文行（匹配前/后/上下）允许填写的最大行数，防止极端输入造成全量渲染。
+const MAX_CONTEXT_LINES = 500;
 // Docker timestamps 行前缀形如 2026-12-09T02:38:21.112168886Z，空格后才是正文。
 const DOCKER_TS_PATTERN = /^(\d{4}-\d{2}-\d{2}T\S+)\s([\s\S]*)$/;
 
@@ -316,13 +316,6 @@ async function openLogs(node, id, name) {
   body.innerHTML = `
     <div class="log-toolbar">
       <input id="logSearch" placeholder="关键词过滤…"/>
-      <select id="logSince" title="按时间范围过滤">
-        <option value="30" selected>最近30分钟</option>
-        <option value="60">最近1小时</option>
-        <option value="180">最近3小时</option>
-        <option value="360">最近6小时</option>
-        <option value="all">全部</option>
-      </select>
       <label class="switch">
         <input type="checkbox" id="logFollow" checked/>
         <span class="track"></span><span class="switch-label">跟随</span>
@@ -338,6 +331,32 @@ async function openLogs(node, id, name) {
       <button class="btn btn-sm" id="logClear">清屏</button>
       <button class="btn btn-sm" id="logDownload">下载</button>
       <span class="muted" id="logCount" style="font-size:12px;margin-left:auto"></span>
+    </div>
+    <div class="log-filter-row">
+      <span class="lf-group">
+        <span class="lf-label">时间范围</span>
+        <select id="logSince" title="按时间范围过滤">
+          <option value="30" selected>最近30分钟</option>
+          <option value="60">最近1小时</option>
+          <option value="180">最近3小时</option>
+          <option value="360">最近6小时</option>
+          <option value="all">全部</option>
+          <option value="custom">自定义范围</option>
+        </select>
+        <div class="log-custom-range" id="logCustomRange" hidden>
+          <input type="datetime-local" id="logStart" step="1" title="开始时间（含）"/>
+          <span class="muted">至</span>
+          <input type="datetime-local" id="logEnd" step="1" title="结束时间（不含）"/>
+          <button class="btn btn-sm btn-primary" id="logRangeApply" type="button">查询</button>
+        </div>
+      </span>
+      <span class="lf-group" id="logCtxGroup" title="填写关键词后才可用：围绕每个匹配行额外展示相邻日志">
+        <span class="lf-label">上下文行</span>
+        <label class="lf-radio"><input type="radio" name="logCtxMode" value="before"/>匹配前</label>
+        <label class="lf-radio"><input type="radio" name="logCtxMode" value="after"/>匹配后</label>
+        <label class="lf-radio"><input type="radio" name="logCtxMode" value="around" checked/>上下各</label>
+        <label class="lf-num"><input type="number" id="logCtxN" min="0" max="500" step="1" value="0" inputmode="numeric" title="额外展示的相邻日志行数，0 表示不扩展"/>行</label>
+      </span>
     </div>
     <div class="log-wrap">
       <div class="log-top-hint" id="logTopHint">向上滚动加载更早日志</div>
@@ -375,21 +394,58 @@ async function openLogs(node, id, name) {
   let loadingOlder = false;   // 历史加载门控，防止滚动事件重复触发
   let autoFollow = true;      // 是否自动滚到底部，用户主动上滑后置 false
   let showTS = body.querySelector('#logTS').checked;
-  // Docker 的 tail 作用于「整个日志文件的最后 N 行」，until 只在该窗口内二次过滤，
-  // 固定小 tail 深翻页时窗口够不到更早历史。故每次翻页递增窗口，使其始终覆盖当前最旧行之前。
-  let tailWindow = HISTORY_TAIL;
-  // sinceIso 是当前时间窗口起点（RFC3339），空串表示不限制（全部）。
-  // 仅在 reloadHistory 时按下拉选择计算一次，翻页/下载复用同一值，保证浏览期间窗口不漂移。
+  // 「全部」模式（无时间窗）专用：Docker tail 作用于整个日志文件末 N 行、无 offset 能力，
+  // 翻页只能递增 tail 窗口使其覆盖当前最旧行之前；时间窗模式不用它，改走后端 limit 截尾。
+  let tailWindow = HISTORY_PAGE;
+  // sinceIso/untilIso 是当前时间窗口的起止（RFC3339），空串表示该侧不限制。
+  // 仅在 reloadHistory 时按当前选择计算一次，翻页/下载复用同一值，保证浏览期间窗口不漂移。
   let sinceIso = '';
+  let untilIso = '';
+  // windowedMode=true 表示查询带 since/until 时间窗（预设窗口或自定义范围）：Docker 先 tail 定位
+  // 文件末 N 行再做时间过滤，小 tail 够不到历史窗口，故发 tail=all 由 daemon 全量时间过滤、
+  // 后端环形缓冲恒定内存截尾最后 PAGE 行，until 游标翻页每页恒定 PAGE 行；该模式同样支持向上翻页。
+  let windowedMode = false;
   // reloadSeq 标识最近一次 reloadHistory：快速连续切换时间范围时，过期请求凭令牌比对丢弃，
   // 避免慢响应晚到后把旧窗口的日志插进新窗口（与 SSE session 令牌同一思路）。
   let reloadSeq = 0;
-  // readSinceIso 把下拉的分钟数换算为 ISO 时间点；「全部」返回空串，由 Docker 服务端硬过滤。
-  const readSinceIso = () => {
-    const mins = Number(body.querySelector('#logSince').value);
-    return Number.isFinite(mins) && mins > 0
-      ? new Date(Date.now() - mins * 60000).toISOString()
-      : '';
+  // toLocalInputValue 把 Date 转为 datetime-local 控件值（本地时区，精确到秒）。
+  const toLocalInputValue = (d) => {
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  };
+  // toLocalRFC3339 输出带本地时区偏移的 RFC3339（如 2026-12-10T00:08:13+08:00），
+  // 完整保留用户所选的墙钟时间，不再像 toISOString() 那样强制换算成 UTC「退 8 小时」。
+  // 偏移量取自浏览器时区，故与 UTC 版表示同一时刻，Docker/Go 按 RFC3339 解析偏移，查询语义完全不变。
+  const toLocalRFC3339 = (d) => {
+    const p = (n) => String(n).padStart(2, '0');
+    const offMin = -d.getTimezoneOffset(); // UTC+8 时为 480
+    const sign = offMin >= 0 ? '+' : '-';
+    const abs = Math.abs(offMin);
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}${sign}${p(Math.floor(abs / 60))}:${p(abs % 60)}`;
+  };
+  // readRange 是唯一的查询参数构造入口：预设窗口返回 {since, until:''}，
+  // 自定义范围返回起止时间；首屏、翻页、下载都复用它，避免各入口拼参不一致。
+  const readRange = () => {
+    if (body.querySelector('#logSince').value !== 'custom') {
+      const mins = Number(body.querySelector('#logSince').value);
+      return {
+        since: Number.isFinite(mins) && mins > 0 ? toLocalRFC3339(new Date(Date.now() - mins * 60000)) : '',
+        until: '',
+      };
+    }
+    const startRaw = body.querySelector('#logStart').value;
+    const endRaw = body.querySelector('#logEnd').value;
+    if (!startRaw && !endRaw) return { error: '请至少填写开始或结束时间' };
+    const start = startRaw ? new Date(startRaw) : null;
+    const end = endRaw ? new Date(endRaw) : null;
+    if ((start && Number.isNaN(start.getTime())) || (end && Number.isNaN(end.getTime()))) {
+      return { error: '时间格式无效，请重新选择' };
+    }
+    if (start && end && start >= end) return { error: '开始时间必须早于结束时间' };
+    return {
+      since: start ? toLocalRFC3339(start) : '',
+      until: end ? toLocalRFC3339(end) : '',
+    };
   };
 
   const isPinnedToBottom = () =>
@@ -432,25 +488,74 @@ async function openLogs(node, id, name) {
     }
   };
 
+  // readContextN 把单选模式 + 单个行数换算成 {before, after} 半径：
+  // before=只取匹配行之前 N 行（grep -B），after=只取之后 N 行（grep -A），around=上下各 N（grep -C）。
+  // 空值/负数归零，硬上限 MAX_CONTEXT_LINES 防极端输入；模式互斥，不再有多框叠加歧义。
+  const readContextN = () => {
+    const raw = Math.floor(Number(body.querySelector('#logCtxN').value));
+    const n = Number.isFinite(raw) && raw > 0 ? Math.min(raw, MAX_CONTEXT_LINES) : 0;
+    const mode = body.querySelector('input[name="logCtxMode"]:checked')?.value || 'around';
+    if (mode === 'before') return { before: n, after: 0 };
+    if (mode === 'after') return { before: 0, after: n };
+    return { before: n, after: n };
+  };
+  // syncContextState：上下文控件仅在有关键词时可用；无关键词整体禁用并变灰，从交互上拦住无效配置。
+  const syncContextState = (hasKw) => {
+    const group = body.querySelector('#logCtxGroup');
+    group.classList.toggle('is-disabled', !hasKw);
+    group.querySelectorAll('input').forEach((el) => { el.disabled = !hasKw; });
+  };
   // applyFilter 必须先于 appendLine/prependLines 声明，const 存在暂时性死区。
-  // 同时负责刷新计数：无关键词显示总行数，有关键词显示「匹配 X / 共 N 行」，
-  // 避免过滤后计数仍显示全部行数造成误导。
+  // 无关键词时全部展示；有关键词时先标记命中行，再按所选方向/行数把命中行相邻行纳入可见集：
+  // 命中行打 .match（高亮），仅因上下文可见的相邻行打 .ctx（弱化），其余 .hide。
+  // 计数随上下文状态切换文案，避免过滤后仍显示全部行数造成误导。
   const applyFilter = () => {
     const kw = body.querySelector('#logSearch').value.trim().toLowerCase();
-    let visible = 0;
-    logBox.querySelectorAll('.log-line').forEach((line) => {
-      const hidden = !!kw && !line.dataset.raw.toLowerCase().includes(kw);
-      line.classList.toggle('hide', hidden);
-      if (!hidden) visible++;
+    const lines = Array.from(logBox.querySelectorAll('.log-line'));
+    const total = lines.length;
+    const countEl = body.querySelector('#logCount');
+    syncContextState(!!kw);
+    if (!kw) {
+      lines.forEach((line) => line.classList.remove('hide', 'match', 'ctx'));
+      countEl.textContent = `${total} 行`;
+      return;
+    }
+    const { before, after } = readContextN();
+    const hit = new Uint8Array(total);
+    let matchCount = 0;
+    lines.forEach((line, i) => {
+      if (line.dataset.raw.toLowerCase().includes(kw)) {
+        hit[i] = 1;
+        matchCount++;
+      }
     });
-    const total = logBox.childElementCount;
-    body.querySelector('#logCount').textContent = kw
-      ? `匹配 ${visible} / 共 ${total} 行`
-      : `${total} 行`;
+    // 以命中行为中心按上下文半径扩张可见区间，相邻命中的窗口自然合并去重。
+    const visible = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      if (!hit[i]) continue;
+      const lo = Math.max(0, i - before);
+      const hi = Math.min(total - 1, i + after);
+      for (let j = lo; j <= hi; j++) visible[j] = 1;
+    }
+    let shown = 0;
+    lines.forEach((line, i) => {
+      const isShown = visible[i] === 1;
+      line.classList.toggle('hide', !isShown);
+      line.classList.toggle('match', isShown && hit[i] === 1);
+      line.classList.toggle('ctx', isShown && hit[i] === 0);
+      if (isShown) shown++;
+    });
+    countEl.textContent = before || after
+      ? `匹配 ${matchCount} / 显示 ${shown} / 共 ${total} 行`
+      : `匹配 ${matchCount} / 共 ${total} 行`;
   };
   // 行数变化后统一走 applyFilter，保证计数与过滤态一致。
   const updateCount = () => applyFilter();
   body.querySelector('#logSearch').oninput = applyFilter;
+  body.querySelector('#logCtxN').oninput = applyFilter;
+  body.querySelectorAll('input[name="logCtxMode"]').forEach((el) => { el.onchange = applyFilter; });
+  // 弹窗初始无关键词，上下文控件先置为禁用态，避免首帧可点。
+  syncContextState(false);
 
   // appendLine 追加新行（首屏历史 + SSE 实时）。仅自动跟随态才滚到底，避免打断用户上滑浏览。
   const appendLine = (stream, raw) => {
@@ -498,20 +603,24 @@ async function openLogs(node, id, name) {
   };
 
   // loadOlder 以 until=最旧行时间戳 向 Docker 取更早日志，返回旧→新后头部插入。
-  // tail 窗口逐页递增（tailWindow），抵消 Docker「tail 先定位文件尾部、until 再过滤」的语义，
-  // 保证读取范围始终覆盖当前最旧行之前；到顶只以去重后零新增为准，不看返回行数（末页本就不足一页）。
+  // 时间窗模式：tail=all + limit=PAGE，后端在 [since, until) 内截尾返回恒定一页；
+  // 全部模式：递增 tailWindow 抵消 Docker「tail 先定位文件尾部、until 再过滤」的语义。
   const loadOlder = async () => {
     if (loadingOlder || !hasMoreOlder) return;
     if (!oldestTs) { markNoMore('该日志无时间戳，不支持向前翻页'); return; }
     loadingOlder = true;
     const token = reloadSeq;
     topHint.textContent = '加载更早日志…';
-    tailWindow += HISTORY_PAGE;
+    if (!windowedMode) tailWindow += HISTORY_PAGE;
     try {
       // since 与 until 同时下发：Docker 在 [since, until) 区间内过滤，翻页不会越出时间窗口起点。
-      const q = new URLSearchParams({
-        follow: '0', tail: String(tailWindow), timestamps: '1', until: oldestTs,
-      });
+      const q = new URLSearchParams({ follow: '0', timestamps: '1', until: oldestTs });
+      if (windowedMode) {
+        q.set('tail', 'all');
+        q.set('limit', String(HISTORY_PAGE));
+      } else {
+        q.set('tail', String(tailWindow));
+      }
       if (sinceIso) q.set('since', sinceIso);
       const resp = await fetch(eventSourceURL(
         `/nodes/${node.id}/containers/${id}/logs?${q.toString()}`));
@@ -520,7 +629,12 @@ async function openLogs(node, id, name) {
       const rawLines = text.split('\n').filter(Boolean);
       const added = prependLines(rawLines);
       if (added === 0) {
-        // 递增窗口已覆盖到文件头（或时间窗口起点）仍无新增，才是真正触达边界。
+        // 去重后零新增即触达文件头（或时间窗口起点），两种模式通用。
+        markNoMore(sinceIso ? '已到时间范围起点' : '已到最早日志');
+        return;
+      }
+      // 后端截尾模式返回不足一页，说明窗口内更早的日志已耗尽；递增 tail 模式以零新增为到顶判据。
+      if (windowedMode && rawLines.length < HISTORY_PAGE) {
         markNoMore(sinceIso ? '已到时间范围起点' : '已到最早日志');
         return;
       }
@@ -531,8 +645,8 @@ async function openLogs(node, id, name) {
         await loadOlder();
       }
     } catch (err) {
-      // 请求失败回退窗口计数，下次重试仍停在同一档，不会因虚增窗口而跳过日志。
-      tailWindow -= HISTORY_PAGE;
+      // 仅全部模式维护 tailWindow：失败回退窗口计数，下次重试仍停在同一档，不会因虚增窗口跳过日志。
+      if (!windowedMode) tailWindow -= HISTORY_PAGE;
       topHint.textContent = '更早日志加载失败：' + err.message;
     } finally {
       loadingOlder = false;
@@ -557,20 +671,36 @@ async function openLogs(node, id, name) {
   };
 
   // reloadHistory 按当前时间范围重新拉取首屏历史，首次打开与切换下拉时共用。
-  // since 在这一刻固定为 ISO 字符串，后续翻页复用同一窗口边界，避免窗口随翻页滑动。
+  // since 在这一刻固定为 RFC3339 字符串，后续翻页复用同一窗口边界，避免窗口随翻页滑动。
   const reloadHistory = async () => {
+    const range = readRange();
+    if (range.error) {
+      toast(range.error, 'error');
+      return;
+    }
     const token = ++reloadSeq;
     logBox.innerHTML = '';
     keySet.clear();
     oldestTs = null;
     hasMoreOlder = true;
-    tailWindow = HISTORY_TAIL;
-    sinceIso = readSinceIso();
+    tailWindow = HISTORY_PAGE;
+    sinceIso = range.since;
+    untilIso = range.until;
+    // 任一侧带时间边界即走后端 limit 截尾分页；两侧皆空（「全部」）走文件尾部 tail 递增。
+    windowedMode = !!(sinceIso || untilIso);
     topHint.textContent = '向上滚动加载更早日志';
     updateCount();
     try {
-      const q = new URLSearchParams({ follow: '0', tail: String(HISTORY_TAIL), timestamps: '1' });
+      const q = new URLSearchParams({ follow: '0', timestamps: '1' });
+      if (windowedMode) {
+        // tail=all 让 daemon 在整份日志上做 since/until 过滤，limit 由后端环形缓冲截尾为最新 PAGE 行。
+        q.set('tail', 'all');
+        q.set('limit', String(HISTORY_PAGE));
+      } else {
+        q.set('tail', String(HISTORY_PAGE));
+      }
       if (sinceIso) q.set('since', sinceIso);
+      if (untilIso) q.set('until', untilIso);
       const resp = await fetch(eventSourceURL(
         `/nodes/${node.id}/containers/${id}/logs?${q.toString()}`));
       if (token !== reloadSeq) return; // 又切换了一次范围，本次响应过期，交给最新一次重载
@@ -581,11 +711,14 @@ async function openLogs(node, id, name) {
         const { ts } = parseLogLine(stripAnsi(line));
         if (ts) { oldestTs = ts; break; }
       }
-      if (!oldestTs) {
-        // 区分「时间窗口内无日志」与「日志本身不带时间戳」，避免给出误导性提示。
-        markNoMore(rawLines.length === 0
-          ? (sinceIso ? '该时间范围内暂无日志' : '暂无日志')
-          : '该日志无时间戳，不支持向前翻页');
+      if (rawLines.length === 0) {
+        // 区分「时间窗口内无日志」与「容器本身暂无日志」，避免给出误导性提示。
+        markNoMore(sinceIso ? '该时间范围内暂无日志' : '暂无日志');
+      } else if (windowedMode && rawLines.length < HISTORY_PAGE) {
+        // 后端截尾不足一页：窗口内日志总共不足 PAGE 行，已全部在首屏。
+        markNoMore(sinceIso ? '已到时间范围起点' : '已到最早日志');
+      } else if (!oldestTs) {
+        markNoMore('该日志无时间戳，不支持向前翻页');
       } else if (hasMoreOlder && logBox.scrollHeight <= logBox.clientHeight + 40) {
         // 首屏行数撑不满日志框时不会产生滚动事件，主动补拉直到填满可视区或触达边界。
         void loadOlder();
@@ -627,12 +760,32 @@ async function openLogs(node, id, name) {
     keySet.clear();
     oldestTs = null;
     hasMoreOlder = true;
-    tailWindow = HISTORY_TAIL;
+    tailWindow = HISTORY_PAGE;
     topHint.textContent = '向上滚动加载更早日志';
     updateCount();
   };
-  // 切换时间范围：重新固定 since 并全量重拉首屏；follow 流只推连接后的新日志，天然落在窗口内，无需重连。
-  body.querySelector('#logSince').onchange = () => {
+  const rangePanel = body.querySelector('#logCustomRange');
+  const startInput = body.querySelector('#logStart');
+  const endInput = body.querySelector('#logEnd');
+  // 切换时间范围：预设项立即重拉；自定义项只展开时间面板并预填「近 30 分钟」，等点查询再拉，避免空值请求。
+  body.querySelector('#logSince').onchange = (e) => {
+    const custom = e.target.value === 'custom';
+    rangePanel.hidden = !custom;
+    if (custom) {
+      if (!startInput.value) startInput.value = toLocalInputValue(new Date(Date.now() - 30 * 60000));
+      if (!endInput.value) endInput.value = toLocalInputValue(new Date());
+      return;
+    }
+    void reloadHistory();
+  };
+  // 应用自定义范围：历史窗口与实时跟随语义互斥，自动关闭 follow，避免窗口外的新日志混进历史视图。
+  body.querySelector('#logRangeApply').onclick = () => {
+    const follow = body.querySelector('#logFollow');
+    if (follow.checked) {
+      follow.checked = false;
+      es?.close();
+      es = null;
+    }
     void reloadHistory();
   };
   body.querySelector('#logFollow').onchange = (e) => {
@@ -655,9 +808,16 @@ async function openLogs(node, id, name) {
     logBox.classList.toggle('nowrap', !e.target.checked);
   };
   body.querySelector('#logDownload').onclick = async () => {
-    // 下载同样受当前时间窗口约束，保证导出内容与界面过滤口径一致；「全部」时不带 since。
-    const q = new URLSearchParams({ follow: '0', tail: '5000', timestamps: '1', download: '1' });
+    // 下载同样受当前时间窗口约束，保证导出内容与界面过滤口径一致；「全部」时不带 since/until。
+    // 时间窗用 tail=all 导出窗口全量、全部模式维持 5000 行上限；不带 limit，分页截尾不影响导出。
+    const q = new URLSearchParams({
+      follow: '0',
+      tail: windowedMode ? 'all' : '5000',
+      timestamps: '1',
+      download: '1',
+    });
     if (sinceIso) q.set('since', sinceIso);
+    if (untilIso) q.set('until', untilIso);
     const resp = await fetch(eventSourceURL(
       `/nodes/${node.id}/containers/${id}/logs?${q.toString()}`));
     downloadText(`${id.slice(0, 12)}.log`, await resp.text());

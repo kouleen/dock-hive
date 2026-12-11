@@ -316,8 +316,32 @@ body.modal-open { overflow: hidden; }
 .log-toolbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
 /* 仅作用于工具栏直接子级搜索框，避免命中 .switch 内视觉隐藏的 checkbox。 */
 .log-toolbar > input { width: 220px; }
-/* 时间范围下拉按内容自适应，窄屏允许收缩，不挤占开关与按钮。 */
-.log-toolbar > select { width: auto; min-width: 118px; max-width: 46vw; flex: none; }
+/* 第二行筛选条件：时间范围独占一行，关键词上下文行数同区排列，窄屏整体自动换行。 */
+.log-filter-row { display: flex; gap: 10px 20px; align-items: center; flex-wrap: wrap; margin: -2px 0 10px; }
+.log-filter-row .lf-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.log-filter-row .lf-label { font-size: 12.5px; font-weight: 600; color: #64748b; white-space: nowrap; }
+/* 时间范围下拉按内容自适应，窄屏允许收缩，不挤占自定义时间控件。 */
+.log-filter-row .lf-group > select { width: auto; min-width: 118px; max-width: 46vw; flex: none; }
+/* 上下文行数：窄数字框固定宽度，标签不换行，输入时布局不跳动。 */
+.lf-num { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: #475569; white-space: nowrap; }
+.lf-num input { width: 64px; padding: 4px 6px; text-align: center; }
+/* 上下文方向单选：圆点 + 文案横向排列，点整段 label 即可切换，选中色与主色一致。 */
+.lf-radio { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: #475569; white-space: nowrap; cursor: pointer; }
+.lf-radio input { margin: 0; accent-color: #2563eb; cursor: pointer; }
+/* 无关键词时上下文控件整体禁用变灰；pointer-events 兜底阻止 label 点击，与 input disabled 双保险。 */
+.log-filter-row .lf-group.is-disabled { opacity: .45; pointer-events: none; }
+.log-filter-row .lf-group.is-disabled .lf-radio,
+.log-filter-row .lf-group.is-disabled .lf-num { cursor: not-allowed; }
+/* 自定义时间范围在筛选行内内联成组（不再独占整行），浅灰底与主工具栏视觉区分。 */
+.log-custom-range {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 10px; background: var(--gray-weak); border-radius: 8px;
+}
+.log-custom-range[hidden] { display: none; }
+.log-custom-range input[type="datetime-local"] {
+  width: auto; flex: none; min-width: 0; padding: 5px 8px; font-size: 12.5px;
+}
+.log-custom-range .muted { font-size: 12.5px; }
 .log-wrap { position: relative; }
 .log-top-hint {
   text-align: center; font-size: 12px; color: #64748b;
@@ -356,6 +380,9 @@ body.modal-open { overflow: hidden; }
 .log-line:last-child { border-bottom: 0; }
 .log-line.stderr { color: #fca5a5; }
 .log-line.hide { display: none; }
+/* 关键词命中行：蓝色弱底 + 左侧色条；仅因上下文窗口带出的相邻行弱化为 68%，两类行一眼可分。 */
+.log-line.match { background: rgba(96, 165, 250, .16); box-shadow: inset 3px 0 0 #60a5fa; }
+.log-line.ctx { opacity: .68; }
 .log-line .ts { color: #64748b; margin-right: 6px; }
 /* 多服务聚合日志的来源标签：按服务名哈希取色，深色终端内用同色弱底色，超长服务名省略号收口。 */
 .log-line .svc-tag {

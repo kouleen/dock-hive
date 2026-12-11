@@ -58,9 +58,19 @@ func (h *Handler) composeLogs(c *gin.Context) {
 		return
 	}
 	project := c.Query("project")
+	// 分页仅用于非下载、非 follow 的历史查询：下载导出全量、follow 走 SSE，均不受 limit 影响。
+	limit := 0
+	if c.Query("follow") != "1" && c.Query("download") != "1" {
+		limit = parseLogLimit(c.Query("limit"))
+	}
+	tail := c.DefaultQuery("tail", "200")
+	if limit > 0 {
+		// 与单容器日志同构：tail=all 让各服务容器先做 since/until 全量时间过滤，截尾在聚合后统一完成。
+		tail = "all"
+	}
 	opts := service.ComposeLogOptions{
 		Follow:     c.Query("follow") == "1",
-		Tail:       c.DefaultQuery("tail", "200"),
+		Tail:       tail,
 		Timestamps: c.Query("timestamps") == "1",
 		Since:      c.Query("since"),
 		Until:      c.Query("until"),
@@ -78,6 +88,10 @@ func (h *Handler) composeLogs(c *gin.Context) {
 				fmt.Sprintf("attachment; filename=%s.log", service.SafeLogName(project)))
 			c.String(http.StatusOK, service.RenderComposeLogSections(lines))
 			return
+		}
+		// 聚合数组保留最后 limit 行（旧→新顺序不变），前端按返回行数是否小于 limit 判定到顶。
+		if limit > 0 && len(lines) > limit {
+			lines = lines[len(lines)-limit:]
 		}
 		ok(c, gin.H{"project": project, "lines": lines})
 		return

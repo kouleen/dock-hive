@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/pkg/stdcopy"
@@ -15,6 +16,79 @@ import (
 	"github.com/kouleen/dock-hive/internal/model"
 	"github.com/kouleen/dock-hive/internal/service"
 )
+
+// maxLogPageLimit 是日志分页单页行数的服务端硬上限：前端固定请求 50 行/页，
+// 这里兜底防止伪造大 limit 把环形缓冲撑成事实上的全量驻留。
+const maxLogPageLimit = 1000
+
+// parseLogLimit 解析分页行数：仅接受正整数，非法/缺省/0 返回 0（表示不分页，走原透传链路），
+// 并截断到 maxLogPageLimit。download 下载必须全量，由调用方先行排除。
+func parseLogLimit(raw string) int {
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return min(n, maxLogPageLimit)
+}
+
+// ringLineBuffer 作为 io.Writer 接收日志字节流，只保留最后 capacity 行（按写入先后）。
+// 时间窗查询必须 tail=all 让 daemon 先做 since/until 过滤（小 tail 会先定位文件尾部而够不到
+// 历史窗口），再由本缓冲在面板侧恒定内存截尾，避免跨天窗口的全量日志驻留内存或一次性下发。
+// 非 TTY 容器的 stdout/stderr 复用同一实例，与透传链路同样写入同一 writer，保持帧间时间顺序。
+type ringLineBuffer struct {
+	capacity int
+	ring     []string
+	head     int // 最旧元素在 ring 中的下标
+	size     int
+	partial  []byte // 尚未遇到换行符的残行
+}
+
+func newRingLineBuffer(capacity int) *ringLineBuffer {
+	return &ringLineBuffer{capacity: capacity, ring: make([]string, 0, capacity)}
+}
+
+func (r *ringLineBuffer) Write(p []byte) (int, error) {
+	r.partial = append(r.partial, p...)
+	for {
+		i := bytes.IndexByte(r.partial, '\n')
+		if i < 0 {
+			break
+		}
+		r.push(string(r.partial[:i]))
+		r.partial = r.partial[i+1:]
+	}
+	return len(p), nil
+}
+
+func (r *ringLineBuffer) push(line string) {
+	if r.size < r.capacity {
+		r.ring = append(r.ring, line)
+		r.size++
+		return
+	}
+	r.ring[r.head] = line
+	r.head = (r.head + 1) % r.capacity
+}
+
+// FlushRemainder 收尾末尾不带换行符的最后一行（Docker 日志通常无尾换行）。
+func (r *ringLineBuffer) FlushRemainder() {
+	if len(r.partial) > 0 {
+		r.push(string(r.partial))
+		r.partial = nil
+	}
+}
+
+// Lines 按旧→新返回缓冲内全部行（至多 capacity 行），供 handler 按原文本格式逐行回写。
+func (r *ringLineBuffer) Lines() []string {
+	out := make([]string, 0, r.size)
+	for i := 0; i < r.size; i++ {
+		out = append(out, r.ring[(r.head+i)%r.capacity])
+	}
+	return out
+}
 
 // containerOp 容器生命周期操作的统一签名。
 type containerOp func(ctx context.Context, n *model.Node, cid string) error
@@ -154,6 +228,16 @@ func (h *Handler) containerLogs(c *gin.Context) {
 	follow := c.Query("follow") == "1"
 	tail := c.DefaultQuery("tail", "200")
 	timestamps := c.Query("timestamps") == "1"
+	// 分页仅用于非下载的历史查询：下载必须导出窗口全量，limit 强制忽略。
+	limit := 0
+	if !follow && c.Query("download") != "1" {
+		limit = parseLogLimit(c.Query("limit"))
+	}
+	// 启用分页时 tail 强制 all：Docker 先 tail 定位文件末 N 行再做 since/until 二次过滤，
+	// 小 tail 够不到历史时间窗；改由 daemon 全量时间过滤、ringLineBuffer 在面板侧截尾最后 limit 行。
+	if limit > 0 {
+		tail = "all"
+	}
 
 	// 必须先 inspect 判定 TTY：非 TTY 容器日志是带 8 字节复用头的 stdout/stderr 多路流，
 	// 用 stdcopy 解复用；TTY 容器（compose tty:true / docker run -t）日志是无任何头的原始字节流，
@@ -192,6 +276,21 @@ func (h *Handler) containerLogs(c *gin.Context) {
 		if c.Query("download") == "1" {
 			c.Header("Content-Disposition",
 				fmt.Sprintf("attachment; filename=%s.log", cid[:min(12, len(cid))]))
+		}
+		if limit > 0 {
+			// 分页路径：恒定内存保留窗口内最后 limit 行，文本格式（含 Docker 时间戳前缀）不变，
+			// 前端仍按纯文本 split('\n') 解析，翻页游标继续取返回首行的时间戳。
+			ring := newRingLineBuffer(limit)
+			if isTTY {
+				_, _ = io.Copy(ring, reader)
+			} else {
+				_, _ = stdcopy.StdCopy(ring, ring, reader)
+			}
+			ring.FlushRemainder()
+			for _, line := range ring.Lines() {
+				_, _ = io.WriteString(c.Writer, line+"\n")
+			}
+			return
 		}
 		if isTTY {
 			// 原始流直接透传，无需解复用。
