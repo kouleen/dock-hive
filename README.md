@@ -11,7 +11,7 @@
 ## 一、核心特性
 
 - **多节点纳管**：一台面板统一管理多台 Docker 主机，支持 4 种接入方式（unix socket / 明文 TCP / TLS / SSH 隧道），复用同一套 Docker SDK。
-- **资源管理**：容器（生命周期、创建/克隆/从镜像生成、日志流）、镜像（拉取/更新/详情/清理/删除、Dockerfile 构建与仓库推送）、网络（创建/删除/连接/断开/详情，支持 IPv6 双栈与自定义 ULA 子网）、数据卷（创建/删除/详情）。
+- **资源管理**：容器（生命周期、创建/克隆/从镜像生成、日志流）、镜像（拉取/更新/打标签/详情/清理/删除、Dockerfile 构建与仓库推送）、网络（创建/删除/连接/断开/详情，支持 IPv6 双栈与自定义 ULA 子网）、数据卷（创建/删除/详情）。
 - **Compose 编排**：按容器 `com.docker.compose.project` 标签自动聚合项目与服务（四种接入模式通用）；SSH 节点经主机 shell 执行 `docker compose` V2（回退 V1）完成 `up -d`/`down`/`pull`/`config`，支持可选 `--env-file` 加载 `.env` 做变量插值，非 SSH 节点支持项目级启动/停止/重启与聚合日志，编排按钮按节点能力置灰。SSH 节点另支持面板内 YAML 编辑：远端文件加载、在线编辑后经 SSH 安全写回（自动备份 + 临时文件原子替换 + 回读校验），无需 SFTP 服务端；并提供「新建编排项目」向导——指定节点目录、加载该目录下文件、选择/新建 compose 文件与可选 `.env` 后直接进入编排。
 - **账号与权限（RBAC）**：邮箱注册（SMTP 验证码）、登录会话、16 个权限点、3 个内置角色、自定义角色、用户/角色两级节点授权、节点级资源隔离。
 - **操作审计**：所有变更类操作落库并经 SSE 实时推送，记录操作人（Actor）、节点、资源、结果与错误信息；只读查询不记录。
@@ -183,18 +183,20 @@ go build -o dock-hive ./main.go
 
 ### 镜像（`internal/service/image.go`、`internal/api/image_handler.go`）
 
-- 列表、详情（`inspect`）、拉取、更新、删除、悬空清理；镜像 ID 一律走查询参数 `?imageId=`，规避镜像名中的斜杠与路由通配冲突。
+- 列表、详情（`inspect`）、拉取、更新、打标签、删除、悬空清理；镜像 ID 一律走查询参数 `?imageId=`，规避镜像名中的斜杠与路由通配冲突。
 - **更新镜像（`UpdateImage`）**：按镜像原有 tag 引用重新拉取，更新前后各做一次 `ImageInspect` 并对比镜像 ID——ID 不变即远端无新版本（`already_latest=true`，对应 Docker 的 *Image is up to date*），ID 变化则标签已指向新镜像（`changed=true`），结果与短 ID 一并经 SSE done 帧回前端区分展示。拉取内核 `streamImagePull` 与普通拉取共用、不重复记审计，更新单独写 `image.update` 审计（含 `changed/old/new`）。引用校验为纯函数 `validateUpdateReference`：空引用、悬空占位标签 `<none>:<none>`、digest 锚定引用（`repo@sha256:...`，内容不可变无更新语义）一律拒绝。
 - **更新的语义边界（如实告知，不代用户做危险动作）**：重新拉取只会把 tag 移到新镜像，旧镜像变为悬空 `<none>` 但**不会自动删除**；正在运行的容器仍持有旧镜像，**必须重建容器才会切换新版本**，面板确认弹窗与结果弹窗均明示该约束，不提供「更新并强制重建容器」的一键动作。
+- **拉取/更新可选仓库凭据**：两个端点的请求体均接受可选的 `username/password`，**仓库地址无需填写**——service 用 Docker 官方 `distribution/reference` 库从镜像标签前缀单点解析 registry（纯函数 `registryServerFromReference`：显式前缀含端口原样返回，无前缀短名归一为 Docker Hub 的 `https://index.docker.io/v1/`，与 `docker login` 口径一致），再经 `encodeRegistryAuth` 编码为 Docker API 契约的 base64 鉴权头透传给 `ImagePullOptions.RegistryAuth`；用户名为空即匿名拉取（鉴权头为空串，走节点已有的 docker login 状态）。**凭据仅在本次请求内存活，不入库、不入审计日志**，与推送/构建弹窗的安全口径完全一致。
+- **打标签（`TagImage`，`POST /images/tag`，挂 `image:manage`，零新增权限点）**：`docker tag` 语义的本地操作——SDK `ImageTag` 只在节点元数据上给镜像追加/重指一个引用名，**不复制镜像层、无网络传输、不推送仓库**；目标标签已存在时按 Docker 原生覆盖语义重新指向源镜像。目标引用经纯函数 `validateTagTarget` 校验：复用通用 `validateImageReference`（拒空/悬空占位/空白/超长），再用 `distribution/reference` 解析，拒绝 digest 锚定（tag 目标必须是 `name:tag`），缺省 tag 经 `TagNameOnly` 补 `:latest`、短名归一为 `docker.io/library/...` 全名后再下发。行内「打标签」按钮对**悬空镜像同样开放**，是给 `<none>` 镜像补名后接续推送的入口；操作写 `image.tag` 审计（含 `target=` 归一引用），成功后前端刷新列表展示新标签。
 
 ### 镜像构建与推送（`internal/service/image_build.go`、`internal/dockclient/manager.go`、`internal/api/image_build_handler.go`）
 
 - **双构建上下文来源**：
   - **远端目录（仅 SSH 节点）**：面板经 SSH 在节点上执行 `tar -C <目录> -cf - .`，由新增的 `RunCommandStream` 原语拿到 `io.ReadCloser` 流式管道，**不落临时文件**直喂 Docker SDK `ImageBuild`；路径复用 Compose 同一套 `validateComposePath` 安全校验（拒绝越界与相对路径），命令参数经 `shellQuote` 转义。非 SSH 节点走该模式会在 service 层被明确拒绝。
-  - **本地上传（四种接入模式通用）**：浏览器 multipart 上传上下文文件，handler 用 `http.MaxBytesReader` 限制 50 MiB（`service.MaxUploadContextBytes`），service 用标准库 `archive/tar` 在内存打包（文件数上限 2000），纯函数 `safeContextPath` 归一化路径并拒绝绝对路径与 `..` 穿越；支持内联 Dockerfile 文本覆盖上下文中的同名条目。
+  - **本地上传（四种接入模式通用）**：浏览器 multipart 上传上下文文件，handler 用 `http.MaxBytesReader` 限制 50 MiB（`service.MaxUploadContextBytes`），service 用标准库 `archive/tar` 在内存打包（文件数上限 2000），纯函数 `safeContextPath` 归一化路径并拒绝绝对路径与 `..` 穿越；支持内联 Dockerfile 文本覆盖上下文中的同名条目。**前端在发请求前按同一 50 MiB 阈值预检**（文件列表实时显示总字节数，超限直接 toast 拦截）——因为服务端在上传中途触发 `MaxBytesReader` 会切断 TCP 连接，浏览器只能得到不透明的 `Failed to fetch`，预检可把这类失败变为明确的中文提示；`streamBuildSSE` 还会把传输层 `TypeError` 统一改写为带排查方向（面板容器重启/网络中断/上下文超限）的错误。
 - **构建参数与标签**：标签经纯函数 `normalizeBuildTags` 去空白/去重/校验（上限 16 个），`validateImageReference` 拒绝空引用与 `<none>:<none>`；`--build-arg` 转换为 SDK 要求的 `map[string]*string`（保留 nil 指针语义），另支持 `--no-cache`、强制拉取基础镜像、`--platform`。
 - **SSE 实时流**：构建/推送均为 POST + SSE，帧协议与镜像拉取一致（`event: progress/done/error`）；`parseBuildStream` 逐行解析经典 builder 的 `stream/aux/errorDetail` 与 BuildKit 的 `status/id` 两类帧，非 JSON 行原样入日志；日志在 service 侧用 `logAccumulator` 有界累积（默认 256 KiB，超限置截断标记），前端日志区限 2000 行防止 DOM 膨胀。`RunCommandStream` 的 `cmdStream` 用 `sync.Once` 保证 `Close` 幂等，并由 context 看门狗在请求取消时关闭 SSH session，防 goroutine 泄漏。
-- **仓库推送与凭据安全**：`PushImage` 按 Docker API 契约把 `{username,password,serveraddress}` 编码为 base64 注册中心鉴权头；**凭据每次弹窗手输、仅在请求内存活，不入库不入日志**。构建成功可在同一弹窗接续推送（携带 `build_id` 回写记录），镜像页也提供独立推送入口。
+- **仓库推送与凭据安全**：`PushImage` 先经 `registryServerFromReference` 从推送引用解析 registry（前端不提供仓库地址字段，杜绝手填与标签前缀不一致），再按 Docker API 契约把 `{username,password,serveraddress}` 编码为 base64 注册中心鉴权头；**凭据每次弹窗手输、仅在请求内存活，不入库不入日志**。构建成功可在同一弹窗接续推送（携带 `build_id` 回写记录），镜像页也提供独立推送入口。
 - **构建历史（`build_records` 表）**：构建开始即落 `building` 记录，成功/失败都回写状态、日志、错误信息与耗时，失败同样保留历史；支持分页查询（信封 `{total,page,page_size,items}`）、状态过滤、节点作用域隔离、详情查看与日志下载、删除（仅删面板记录，不删节点镜像）。审计复用 `image` 资源类型，action 为 `image.build`/`image.push`，**零新增权限点**：构建/推送/文件读写/删记录挂 `image:manage`，历史查看挂 `image:view`。
 
 ### 网络（`internal/service/network.go`）
@@ -214,6 +216,8 @@ go build -o dock-hive ./main.go
 
 - **双轨能力模型**：项目发现与服务聚合走 Docker SDK，读取容器的 `com.docker.compose.project`/`...service`/`...config_files`/`...working_dir` 标签反向归并，**四种接入模式通用**；真正的 YAML 编排（up/down/pull/config）需要主机 shell，仅 SSH 节点可用。前端经 `GET /compose/capabilities` 拿到 `orchestration` 标记，非 SSH 节点把「编排」按钮置灰并说明原因。
 - **SSH CLI 路径**：`detectComposeBinary` 优先探测 `docker compose`（V2 子命令）、回退 `docker-compose`（V1 独立二进制），结果按节点 ID 缓存（`sync.Map`，仅缓存成功结果，失败不缓存，节点装好后免重启生效）。命令由纯函数 `buildComposeCommand` 构造：动作走固定白名单（`up/down/pull/config`，`up` 固定追加 `-d` 后台化，`down` 刻意不带 `-v` 以保护数据卷），文件路径/项目名/服务名等一切外部输入经 `shellQuote` 单引号转义，`validateComposePath` 再强制绝对路径、拒绝换行/空字节，封死 shell 注入。可选 `env_file` 入参映射 compose 顶层 `--env-file`（放在 action 之前，留空则该选项完全不出现），同样强制绝对路径并转义，用于 `.env` 变量插值；是否加载完全由用户决定，不做隐式默认。
+- **pull 可选私有仓库凭据（无仓库地址输入框）**：`ComposeActionInput` 接受可选 `username/password`，仅 `pull` 动作且用户名非空时生效，匿名拉取请求体与旧版完全一致。仓库地址不让用户手填——后端先经既有 SSH 读文件通道拉取全部 compose 文件，纯函数 `extractRegistryHosts` 用正则提取 `image:` 字段并经 `distribution/reference` 解析 registry（`${...}`/`$VAR` 插值条目静态不可解析则跳过，Docker Hub 短名归一为空串，多文件结果去重保序，全部无法识别时回退 Hub 登录）。`buildComposePullAuthCommand` 据此生成一次性 shell 脚本：`mktemp -d` 建独立 HOME 目录，`docker login` 与 `docker compose pull` 全部经 `HOME=$AUTH_DIR` 重定向，**绝不污染节点真实 `~/.docker/config.json`**，`trap EXIT` 保证任何退出路径都清理；密码经单引号 here-doc 走 `--password-stdin`，不进进程 argv（`ps` 不可见），密码含换行/空字节/定界符串直接拒绝，用户名与 registry 一律 `shellQuote` 转义；V1/V2 CLI 通吃（V1 docker-compose 同样读 `$HOME/.docker/config.json`）。函数同时产出执行版与脱敏版两条命令，**回显的 `Command` 与审计日志只写脱敏版（密码行替换为 `***`）**，凭据仅在请求内存活、不入库。
+- **pull 实时流式（SSE，区别于 up/down/config 的阻塞回显）**：`RunComposeCLIStream` 复用构建同款 `RunCommandStream` SSH 原语拿 stdout 管道，`bufio.Scanner` 逐行读出，handler 经 `POST /compose/action/stream` 按 `event:progress` 帧实时推送（帧协议与镜像拉取/构建完全一致），命令结束推 `done`（携带脱敏命令与 1 MiB 有界累积输出，超限截断但实时行不受影响），非 SSH/未装 compose/参数非法等前置失败推 `error` 帧；退出码非零仍走 `done` 并带 `success=false`，不转 HTTP 错误。前端 pull 弹窗逐行滚动、限 2000 行 DOM，并支持「取消拉取」——AbortController 断开 SSE 后 request ctx 看门狗关闭 SSH session，远端 pull 进程随之终止。命令构造、凭据脚本与脱敏审计与阻塞路径同源（抽取共享 `prepareComposeCommand`，`up/down/config` 仍走 `RunComposeCLI` 一次性 JSON 回显）。注意非交互 SSH 没有 PTY，compose 在管道下只产出纯文本进度行（`Pulling/Downloading/Extract/Pull complete`），终端里靠回车刷新的动态百分比进度条依赖 TTY，此通道天然不产生，逐行文本已可看清每个镜像/层执行到哪一步。
 - **SDK 项目级路径**：`start/stop/restart` 遍历项目下全部容器调 Docker API，不解析 YAML、不创建/销毁编排资源，仅驱动已存在的容器；部分失败时汇总每个服务的错误并在结果里给出「成功 N/总数」。
 - **项目日志（与单容器日志同构）**：不再返回分节大字符串，改为结构化的 `ComposeLogLine{service,stream,line}`。历史走 `ProjectLogLines`：逐容器 `ContainerInspect` 判 TTY，TTY 原始流 `io.Copy`、非 TTY 用 `stdcopy` 解复用，`composeLineSplitter` 按行切分并打上服务/流标签，`tail/timestamps/since/until` 原样下推到每个服务容器；follow 走 `ProjectLogStream`，对项目下各服务容器并发 `Follow` 订阅、goroutine fan-in 到带缓冲通道，由单一 pump 线程回调 handler 编码 SSE（帧 `event:log` + `{service,stream,line}`，避免并发写 `ResponseWriter`），客户端断开即 `cancel` 全部读取并经 `select` 放弃残留发送，无 goroutine 泄漏。单服务读取失败降级为一行 stderr 诊断，不影响其余服务。`follow=0` 返回 JSON `{project,lines}`，带 `download=1` 时由 `RenderComposeLogSections` 还原为按服务分节的 `.log` 文本（文件名经 `SafeLogName` 消毒防路径穿越）。前端查看器复用容器日志的 ANSI 清理与时间戳解析，支持关键词过滤、时间窗、SSE 跟随、时间戳/自动换行开关、清屏、下载、向上翻页与回到底部，每行额外带按服务名哈希取色的服务标签。
 - **执行结果回显**：命令只要真正下发，退出码非零不转成 HTTP 错误，而写入 `ComposeCommandResult.success=false/error`，把 stdout 与 stderr 诊断一并返回前端弹窗展示；仅非 SSH、未装 compose、非法入参、上下文超时等基础设施故障才返回错误码。
@@ -257,6 +261,7 @@ go build -o dock-hive ./main.go
 - 每 30s（`DOCKHIVE_SSE_KEEPALIVE` 可调，`0s` 禁用）下发一帧 SSE 注释 `: keepalive`，浏览器自动忽略，仅用于防止代理掐断空闲连接。
 - 后台采样器（`sampler`）按 `DOCKHIVE_SAMPLE_INTERVAL` 定时采样并广播指标，前端正常连接时零周期请求；断线重连成功后做一次全量拉取补齐，**不降级为定时轮询**。
 - 优雅退出：`http.Server` 通过 `BaseContext` 绑定根 context，收到退出信号后 SSE、日志 follow 等长连接的 request ctx 立即取消，`Shutdown` 不必干等超时；再用 WaitGroup 等心跳/采样循环退出，最后关闭存储与客户端。
+- 访问日志（`requestLogger`）：每个请求结束后向标准日志输出一行 `HTTP <方法> <路径> -> <状态码> (<耗时>, <字节>)`，只记 URL 路径、不记 query/body/Authorization，避免令牌与仓库凭据落盘；`docker logs dock-hive` 可直接据此判定请求是否到达面板及结束状态，是区分浏览器 `Failed to fetch`（请求未到达：容器重启/网络中断/上传超限被切连接）与业务失败（请求到达、SSE error 帧）的第一证据。
 
 ---
 
@@ -287,7 +292,7 @@ go build -o dock-hive ./main.go
 - 网络：`/nodes/:id/networks` GET/POST/DELETE + `inspect`/`connect`/`disconnect`。
 - 数据卷：`/nodes/:id/volumes` GET/POST/DELETE + `inspect`。
 - Compose（查看挂 `compose:view`，动作挂 `compose:manage`）：`GET /nodes/:id/compose/capabilities|projects|services|file|dir`（`dir` 经 SSH 列举目录一层条目，供新建向导选文件）、`GET /nodes/:id/compose/logs`（`follow=1` 返回 SSE 帧 `{service,stream,line}`；`follow=0` 返回结构化 `lines`，支持 `tail/timestamps/since/until`，`download=1` 导出按服务分节文本）；`POST /nodes/:id/compose/file`（SSH YAML 读写：加载/安全写回）、`POST /nodes/:id/compose/action`（SSH CLI：up/down/pull/config，body 可选 `env_file` 映射 `--env-file`）、`POST /nodes/:id/compose/project/action`（SDK 项目级：start/stop/restart）。
-- 镜像：`/nodes/:id/images` GET/DELETE + `inspect`/`pull`/`update`（SSE 进度流，done 帧携带 changed 与前后短 ID）/`prune`/`push`（SSE 推送流，body 含 reference 与仅请求内存活的 registry 凭据）/`build`（SSE 构建流：JSON 远端目录形态或 multipart 上传形态）+ `build/dir`/`build/file`（SSH 目录浏览与 Dockerfile 读写，`image:manage`）。
+- 镜像：`/nodes/:id/images` GET/DELETE + `inspect`/`pull`/`update`（SSE 进度流，body 可选 `username/password` 私有仓库凭据，仓库地址从镜像标签自动解析，匿名拉取时留空；update 的 done 帧携带 changed 与前后短 ID）/`prune`/`push`（SSE 推送流，body 含 reference 与仅请求内存活的 username/password 凭据）/`build`（SSE 构建流：JSON 远端目录形态或 multipart 上传形态）+ `build/dir`/`build/file`（SSH 目录浏览与 Dockerfile 读写，`image:manage`）。
 - 构建历史：`GET /builds`（`image:view`，分页信封 `{total,page,page_size,items}`，支持 `status` 过滤与节点作用域强制过滤）、`GET /builds/:id`（详情，含完整日志）、`DELETE /builds/:id`（`image:manage`，仅删记录不删镜像）。
 - 监控（`monitor:view`）：`GET /nodes/:id/metrics/history`（SQLite 温数据回填 + 环形缓冲快照合并，响应结构不变）。
 - 告警：`GET /alerts`（事件分页，`?page&page_size&status&severity`，`monitor:view`）；`/alerts/rules` GET（`monitor:view`）/POST（`monitor:manage`），`/alerts/rules/:id` PUT/DELETE 与 POST `/alerts/rules/:id/toggle`（均 `monitor:manage`）。
@@ -306,10 +311,9 @@ go build -o dock-hive ./main.go
 5. **compose 环境变量滞后**：`docker-compose.yml` 未转发 SMTP、SSE、Session、心跳阈值、监控历史窗口、指标保留期/刷盘间隔与告警通道等新增变量，容器内使用注册/调参/告警外发/指标调优需自行补齐。
 6. **明文 TCP（2375）风险**：无加密无认证，仅限可信内网；跨不可信网络优先用 SSH 隧道或 TLS 2376。
 7. **隔离粒度**：当前为节点级隔离，无容器/镜像等对象级 ACL；多用户并发操作同一节点内资源不做进一步权限切分（自用面板的有意取舍）。
-8. **访问日志**：`requestLogger` 目前是空实现，结构化 logger 待替换。
-9. **告警能力边界**：邮件/Webhook 是尽力而为的通知（失败只记录在事件上、不重试引擎评估），无人工 ack/认领、静默期计划与通知模板定制；单进程内存评估态不支持多实例水平扩展，告警引擎多副本部署会重复通知（当前单二进制部署的有意约束）。
-10. **验证边界**：开发机无 Docker 运行时，针对真实 daemon 的操作（TTY 日志、网络/卷创建删除、容器生命周期、真实采样曲线与告警触发链路等）无法本地端到端验证，仅能保证编译、单元测试（纯函数/假实现/httptest）、前端语法与字段契约。
-11. **Compose 编排的通道边界**：`up/down/pull/config` 与 YAML 文件读写都依赖主机 shell，仅 SSH 接入节点可用；local/tcp/tls 节点没有命令通道，只能做基于 label 的项目查看、项目级 start/stop/restart 与聚合日志，编排与文件编辑入口在前端置灰/隐藏、后端也独立拒绝。YAML 编辑走 SSH 命令通道 + base64 传输而非 SFTP 协议（无需节点开启 SFTP 子系统，但要求节点存在 `base64`/`cp`/`mv` 等 coreutils 命令，常规 Linux 默认具备），单文件上限 1 MiB，仅支持单文件在线编辑（多文件 override 仍靠路径列表分别执行），不提供目录浏览与二进制文件上传。项目发现依赖容器已携带 compose label，未部署过的项目不会出现在列表里（属预期，非故障）。
+8. **告警能力边界**：邮件/Webhook 是尽力而为的通知（失败只记录在事件上、不重试引擎评估），无人工 ack/认领、静默期计划与通知模板定制；单进程内存评估态不支持多实例水平扩展，告警引擎多副本部署会重复通知（当前单二进制部署的有意约束）。
+9. **验证边界**：开发机无 Docker 运行时，针对真实 daemon 的操作（TTY 日志、网络/卷创建删除、容器生命周期、真实采样曲线与告警触发链路等）无法本地端到端验证，仅能保证编译、单元测试（纯函数/假实现/httptest）、前端语法与字段契约。
+10. **Compose 编排的通道边界**：`up/down/pull/config` 与 YAML 文件读写都依赖主机 shell，仅 SSH 接入节点可用；local/tcp/tls 节点没有命令通道，只能做基于 label 的项目查看、项目级 start/stop/restart 与聚合日志，编排与文件编辑入口在前端置灰/隐藏、后端也独立拒绝。YAML 编辑走 SSH 命令通道 + base64 传输而非 SFTP 协议（无需节点开启 SFTP 子系统，但要求节点存在 `base64`/`cp`/`mv` 等 coreutils 命令，常规 Linux 默认具备），单文件上限 1 MiB，仅支持单文件在线编辑（多文件 override 仍靠路径列表分别执行），不提供目录浏览与二进制文件上传。项目发现依赖容器已携带 compose label，未部署过的项目不会出现在列表里（属预期，非故障）。
 
 ---
 

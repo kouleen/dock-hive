@@ -67,6 +67,7 @@ async function load() {
                 <div class="actions">
                   ${hasPermission('container:manage') ? `<button class="btn btn-sm" data-act="run" data-id="${encodeURIComponent(img.id)}">创建容器</button>` : ''}
                   <button class="btn btn-sm" data-act="detail" data-id="${encodeURIComponent(img.id)}">详情</button>
+                  ${hasPermission('image:manage') ? `<button class="btn btn-sm" data-act="tag" data-id="${encodeURIComponent(img.id)}">打标签</button>` : ''}
                   ${hasPermission('image:manage') && !img.dangling ? `<button class="btn btn-sm" data-act="update" data-id="${encodeURIComponent(img.id)}">更新</button>` : ''}
                   ${hasPermission('image:manage') && !img.dangling ? `<button class="btn btn-sm" data-act="push" data-id="${encodeURIComponent(img.id)}">推送</button>` : ''}
                   ${hasPermission('image:manage') ? `<button class="btn btn-sm btn-danger" data-act="remove" data-id="${encodeURIComponent(img.id)}">删除</button>` : ''}
@@ -80,6 +81,7 @@ async function load() {
         const target = images.find((x) => encodeURIComponent(x.id) === btn.dataset.id);
         if (btn.dataset.act === 'detail') return openImageDetail(node, target);
         if (btn.dataset.act === 'run') return runFromImage(node, target);
+        if (btn.dataset.act === 'tag') return openTag(node, target);
         if (btn.dataset.act === 'update') return updateImage(node, target);
         if (btn.dataset.act === 'push') return openPush(node, target);
         removeImage(btn.dataset.id, target);
@@ -196,12 +198,35 @@ async function prune() {
   }
 }
 
+// registryAuthFields 生成可选私有仓库凭据表单片段：用户名留空即匿名，
+// 仓库地址无需填写——后端从镜像标签前缀（如 ghcr.io/...）自动解析；
+// 凭据仅本次请求内存活、面板不落库，与推送/构建弹窗同一口径。
+function registryAuthFields(prefix) {
+  return `
+    <div class="field">
+      <span>私有仓库凭据<span class="hint">可选；用户名留空即匿名拉取，仓库地址按镜像标签自动识别，凭据仅用于本次请求，面板不会保存</span></span>
+      <div class="editor-path-row">
+        <input id="${prefix}Username" placeholder="用户名" autocomplete="off"/>
+        <input id="${prefix}Password" type="password" placeholder="密码 / 令牌" autocomplete="new-password"/>
+      </div>
+    </div>`;
+}
+
+// collectRegistryAuth 收集弹窗中的仓库凭据，供 pull/update payload 透传。
+function collectRegistryAuth(container, prefix) {
+  return {
+    username: container.querySelector(`#${prefix}Username`).value.trim(),
+    password: container.querySelector(`#${prefix}Password`).value,
+  };
+}
+
 function openPull() {
   const node = currentNode();
   const body = document.createElement('div');
   body.innerHTML = `
     <label class="field"><span>镜像名<span class="hint">支持私有仓库地址，例如 registry.example.com/app/api:v1.2</span></span>
       <input id="pullRef" placeholder="nginx:1.27" value=""/></label>
+    ${registryAuthFields('pull')}
     <div id="pullProgress" style="max-height:46vh;overflow:auto;margin-top:8px"></div>`;
   const footer = document.createElement('div');
   footer.style.display = 'flex';
@@ -239,7 +264,7 @@ function openPull() {
     progress.innerHTML = '';
     renderMsg({ status: '开始拉取 ' + reference + ' …' });
     try {
-      await streamImageAction(node.id, 'pull', { reference }, renderMsg, abortCtrl.signal);
+      await streamImageAction(node.id, 'pull', { reference, ...collectRegistryAuth(body, 'pull') }, renderMsg, abortCtrl.signal);
       renderMsg({ status: '✓ 拉取完成' });
       toast('镜像拉取成功', 'success');
       load();
@@ -258,6 +283,49 @@ function openPull() {
   };
 }
 
+// openTag 给本地镜像追加引用名（docker tag 语义）：不复制层、不推送，目标标签已存在则被覆盖重指。
+// 悬空镜像（<none>）同样开放——这正是给无标签镜像补名字、再走推送的入口。
+function openTag(node, img) {
+  const existing = (img.repo_tags || []).filter((t) => t && t !== '<none>:<none>');
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <label class="field"><span>源镜像<span class="hint">ID：${escapeHTML(img.short_id)}${existing.length ? `；现有引用：${existing.map(escapeHTML).join('、')}` : '（悬空镜像，暂无引用名）'}</span></span>
+      <input class="mono" value="${escapeHTML(img.short_id)}" readonly/>
+    </label>
+    <label class="field"><span>目标引用<span class="hint">name:tag 形式，可含仓库地址，如 ghcr.io/kouleen/gateway:v1.2；缺省 tag 自动补 latest</span></span>
+      <input id="tagTarget" class="mono" autocomplete="off" placeholder="ghcr.io/kouleen/gateway:v1.2"/>
+    </label>
+    <div class="hint">打标签只在本节点新增一个引用名，不复制镜像层、不推送仓库；目标标签若已存在，会被重新指向当前镜像。</div>`;
+  const footer = document.createElement('div');
+  footer.style.display = 'flex';
+  footer.style.gap = '10px';
+  footer.innerHTML = `
+    <button class="btn" data-act="cancel">关闭</button>
+    <button class="btn btn-primary" data-act="ok">确认打标签</button>`;
+  const modal = openModal({ title: `打标签 · ${img.short_id}`, body, footer });
+  const input = body.querySelector('#tagTarget');
+  input.focus();
+  footer.querySelector('[data-act=cancel]').onclick = () => modal.close();
+  footer.querySelector('[data-act=ok]').onclick = async () => {
+    const target = input.value.trim();
+    if (!target) return toast('请填写目标引用', 'error');
+    const okBtn = footer.querySelector('[data-act=ok]');
+    okBtn.disabled = true;
+    try {
+      const result = await api.post(`/nodes/${node.id}/images/tag`, {
+        image_id: img.id,
+        target,
+      });
+      toast(`已打标签：${result.target}`, 'success', 4500);
+      modal.close();
+      load();
+    } catch (err) {
+      toast(err.message, 'error', 6000);
+      okBtn.disabled = false;
+    }
+  };
+}
+
 // openPush 推送本地镜像到仓库：引用可在多 tag 间选择，凭据仅本次请求使用、面板不落库。
 function openPush(node, img) {
   const refs = (img.repo_tags || []).filter((t) => t && t !== '<none>:<none>');
@@ -272,9 +340,7 @@ function openPush(node, img) {
         ? `<select id="pushRef" class="mono">${refs.map((r) => `<option value="${escapeHTML(r)}">${escapeHTML(r)}</option>`).join('')}</select>`
         : `<input id="pushRef" class="mono" value="${escapeHTML(refs[0])}" readonly/>`}
     </label>
-    <label class="field"><span>仓库地址<span class="hint">Docker Hub 可留空，私有仓库填 registry.example.com</span></span>
-      <input id="pushRegistry" class="mono" placeholder="registry.example.com" autocomplete="off"/></label>
-    <label class="field"><span>用户名</span>
+    <label class="field"><span>用户名<span class="hint">仓库地址按推送引用的标签前缀自动识别，无需手填</span></span>
       <input id="pushUsername" autocomplete="off" placeholder="Docker Hub 用户名或仓库账号"/></label>
     <label class="field"><span>密码 / 令牌<span class="hint">仅用于本次推送请求，面板不会保存</span></span>
       <input id="pushPassword" type="password" autocomplete="new-password" placeholder="密码或访问令牌"/></label>
@@ -316,7 +382,6 @@ function openPush(node, img) {
     try {
       await streamImageAction(node.id, 'push', {
         reference,
-        registry: body.querySelector('#pushRegistry').value.trim(),
         username,
         password: body.querySelector('#pushPassword').value,
       }, renderMsg, abortCtrl.signal);
@@ -435,6 +500,7 @@ async function updateImage(node, img) {
     <div class="compose-tip warn" style="margin:0 0 12px">
       更新只拉取新镜像，不会自动重建容器：正在运行的容器仍使用旧版本，需手动重建后才会切换；旧镜像会变为悬空（&lt;none&gt;）状态，不会被自动删除。
     </div>
+    ${registryAuthFields('upd')}
     <div id="updProgress" style="max-height:42vh;overflow:auto"></div>`;
   const footer = document.createElement('div');
   footer.style.display = 'flex';
@@ -474,7 +540,7 @@ async function updateImage(node, img) {
     cancelBtn.textContent = '取消更新';
     renderMsg({ status: '开始更新 ' + reference + ' …' });
     try {
-      const result = await streamImageAction(node.id, 'update', { reference }, renderMsg, abortCtrl.signal);
+      const result = await streamImageAction(node.id, 'update', { reference, ...collectRegistryAuth(body, 'upd') }, renderMsg, abortCtrl.signal);
       if (result.already_latest) {
         renderMsg({ status: '✓ 远端无新版本，当前已是最新（镜像 ID 未变化）' });
         toast('镜像已是最新', 'success');

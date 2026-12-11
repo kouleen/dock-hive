@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/distribution/reference"
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/image"
 
@@ -214,6 +215,25 @@ func tarUploadContext(files map[string][]byte, inlineDockerfile string) ([]byte,
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// dockerHubAuthServer 是 docker login 写入 ~/.docker/config.json 的 Docker Hub 标准 serveraddress，
+// 对 Docker Hub 镜像做凭据认证时必须用它，而不是归一化后的 docker.io。
+const dockerHubAuthServer = "https://index.docker.io/v1/"
+
+// registryServerFromReference 从镜像引用中解析注册中心地址，作为 RegistryAuth 的 serveraddress。
+// 镜像标签本身已携带 registry 前缀（如 ghcr.io/kouleen/app:v1），daemon 按此前缀路由，
+// 因此无需用户手填仓库地址：显式前缀原样返回（含端口），无前缀的短名归一为 Docker Hub。
+// 解析失败时返回空串兜底，凭据仍可编码，最终由 daemon 按引用自行裁决。
+func registryServerFromReference(ref string) string {
+	named, err := reference.ParseNormalizedNamed(strings.TrimSpace(ref))
+	if err != nil {
+		return ""
+	}
+	if domain := reference.Domain(named); domain != "" && domain != "docker.io" {
+		return domain
+	}
+	return dockerHubAuthServer
 }
 
 // encodeRegistryAuth 按 Docker API 要求把仓库凭据编码为 base64(JSON)，
@@ -483,6 +503,8 @@ func (s *Service) PushImage(ctx context.Context, n *model.Node, ref string, cred
 	if err := validateImageReference(ref); err != nil {
 		return err
 	}
+	// 仓库地址统一从镜像引用解析，忽略调用方传入值，避免手填与标签前缀不一致。
+	cred.Server = registryServerFromReference(ref)
 	authB64, err := encodeRegistryAuth(cred)
 	if err != nil {
 		return err

@@ -12,6 +12,10 @@ import { hasPermission } from '../auth.js';
 
 const PAGE_SIZE = 10;
 const MAX_LOG_LINES = 2000;
+// 与后端 service.MaxUploadContextBytes（50 MiB）保持一致的客户端预检阈值：
+// 超限时在浏览器侧直接拦截，不发请求，避免服务端 MaxBytesReader 在上传中途
+// 切断连接，浏览器只给出不透明的 "Failed to fetch"。
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const DEFAULT_DOCKERFILE = 'FROM alpine:3.20\nWORKDIR /app\nCOPY . .\nCMD ["sh"]\n';
 
 let page = 1;
@@ -193,7 +197,19 @@ async function streamBuildSSE(url, body, isForm, signal, onFrame) {
   if (!isForm) headers['Content-Type'] = 'application/json';
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
-  const resp = await fetch(url, { method: 'POST', headers, body, signal });
+  let resp;
+  try {
+    resp = await fetch(url, { method: 'POST', headers, body, signal });
+  } catch (err) {
+    // AbortError 是用户主动取消，交给上层分支处理，不改写。
+    if (err.name === 'AbortError') throw err;
+    // 其余 TypeError（典型文案 "Failed to fetch"）意味着响应头都没拿到：
+    // 面板容器重启/不可达、网络中断，或上传模式下请求体过大被服务端中途切连接。
+    const hint = isForm
+      ? '请求未能送达面板：请检查面板容器是否正常运行、网络是否中断，以及上传上下文是否超过 50 MiB 上限'
+      : '请求未能送达面板：请检查面板容器是否重启或网络是否中断后重试';
+    throw new Error(`${hint}（${err.message}）`);
+  }
   if (resp.status === 401) {
     handleUnauthorized();
     throw new Error('登录已失效，请重新登录');
@@ -294,12 +310,11 @@ function openBuildModal(node) {
     <div class="field">
       <label class="switch"><input type="checkbox" id="optPush"/><span class="track"></span><span class="switch-label">构建成功后推送到镜像仓库</span></label>
       <div id="pushFields" hidden style="margin-top:8px">
-        <input id="pushRegistry" placeholder="仓库地址，如 registry.example.com" class="mono" style="margin-bottom:8px"/>
         <div class="editor-path-row">
           <input id="pushUsername" placeholder="用户名" autocomplete="off"/>
           <input id="pushPassword" type="password" placeholder="密码/令牌" autocomplete="new-password"/>
         </div>
-        <div class="hint" style="margin-top:6px">凭据仅用于本次推送请求，面板不会保存；推送引用取第一个镜像标签。</div>
+        <div class="hint" style="margin-top:6px">仓库地址按镜像标签前缀自动识别，无需手填；凭据仅用于本次推送请求，面板不会保存，推送引用取第一个镜像标签。</div>
       </div>
     </div>
 
@@ -420,6 +435,8 @@ function openBuildModal(node) {
   };
 
   // 本地上传文件收集。
+  // uploadTotalBytes 汇总当前待上传文件字节数，供列表展示与提交前 50 MiB 预检。
+  const uploadTotalBytes = () => Array.from(uploadFiles.values()).reduce((sum, f) => sum + f.size, 0);
   const renderFileList = () => {
     const list = $('#fileList');
     if (!uploadFiles.size) {
@@ -427,10 +444,16 @@ function openBuildModal(node) {
       list.textContent = '未选择文件';
       return;
     }
+    const total = uploadTotalBytes();
+    const over = total > MAX_UPLOAD_BYTES;
     list.className = 'file-list';
-    list.innerHTML = Array.from(uploadFiles.entries())
-      .map(([p, f]) => `<div class="file-row mono"><span>${escapeHTML(p)}</span><span class="muted">${formatBytes(f.size)}</span></div>`)
-      .join('');
+    list.innerHTML = `
+      <div class="file-row mono" style="font-weight:600;color:${over ? '#dc2626' : 'inherit'}">
+        <span>共 ${uploadFiles.size} 个文件，合计 ${formatBytes(total)}${over ? '（已超 50 MiB 上限，请精简后再构建）' : ''}</span>
+      </div>
+      ${Array.from(uploadFiles.entries())
+        .map(([p, f]) => `<div class="file-row mono"><span>${escapeHTML(p)}</span><span class="muted">${formatBytes(f.size)}</span></div>`)
+        .join('')}`;
   };
   const collectFiles = (fileList, stripFirstSegment) => {
     for (const f of Array.from(fileList)) {
@@ -497,10 +520,16 @@ function openBuildModal(node) {
     if (mode === 'upload' && !uploadFiles.size && !$('#dockerfileEditor').value.trim()) {
       return toast('请上传上下文文件或填写 Dockerfile', 'error');
     }
+    // 客户端预检：超限直接拦截不发请求，否则服务端在上传中途切连接只会得到不透明的 Failed to fetch。
+    if (mode === 'upload') {
+      const totalBytes = uploadTotalBytes() + new Blob([$('#dockerfileEditor').value]).size;
+      if (totalBytes > MAX_UPLOAD_BYTES) {
+        return toast(`上传上下文合计 ${formatBytes(totalBytes)}，超过 50 MiB 上限；请剔除 vendor/.git/构建产物等大文件，或改用 SSH 远端目录模式`, 'error', 8000);
+      }
+    }
     const buildArgs = collectArgs();
     const wantPush = $('#optPush').checked;
     const pushCred = {
-      registry: $('#pushRegistry').value.trim(),
       username: $('#pushUsername').value.trim(),
       password: $('#pushPassword').value,
     };
@@ -547,12 +576,11 @@ function openBuildModal(node) {
       toast('镜像构建成功', 'success');
 
       if (wantPush) {
-        appendLog(`▶ 推送 ${tags[0]} → ${pushCred.registry || '默认仓库'}`);
+        appendLog(`▶ 推送 ${tags[0]}`);
         await streamBuildSSE(
           `/api/nodes/${node.id}/images/push`,
           JSON.stringify({
             reference: tags[0],
-            registry: pushCred.registry,
             username: pushCred.username,
             password: pushCred.password,
             build_id: record?.id || 0,

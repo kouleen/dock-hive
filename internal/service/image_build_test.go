@@ -162,6 +162,26 @@ func TestEncodeRegistryAuth(t *testing.T) {
 	}
 }
 
+// TestRegistryServerFromReference 仓库地址从镜像标签前缀解析：
+// 显式 registry（含端口/localhost）原样返回，无前缀短名归一为 Docker Hub 认证地址，非法引用兜底空串。
+func TestRegistryServerFromReference(t *testing.T) {
+	cases := map[string]string{
+		"ghcr.io/kouleen/gateway:latest":         "ghcr.io",
+		"registry.example.com:5000/app/api:v1.2": "registry.example.com:5000",
+		"localhost:5000/app:latest":              "localhost:5000",
+		"nginx:1.27":                             dockerHubAuthServer,
+		"library/redis:7-alpine":                 dockerHubAuthServer,
+		"nginx":                                  dockerHubAuthServer,
+		"  ghcr.io/kouleen/app:v1  ":             "ghcr.io",
+		"INVALID UPPER WITH SPACE:tag":           "",
+	}
+	for ref, want := range cases {
+		if got := registryServerFromReference(ref); got != want {
+			t.Errorf("registryServerFromReference(%q) = %q, want %q", ref, got, want)
+		}
+	}
+}
+
 // TestBuildTarCommand 远端打包命令必须带 -C 目录且路径经单引号转义。
 func TestBuildTarCommand(t *testing.T) {
 	cmd := buildTarCommand("/opt/app")

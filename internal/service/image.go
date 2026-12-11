@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/distribution/reference"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
 
@@ -98,23 +99,31 @@ func (s *Service) InspectImage(ctx context.Context, n *model.Node, imageID strin
 
 // PullImage 拉取镜像，逐行解析 Docker 返回的 JSON 流并回调进度；
 // onProgress 为 nil 时静默消费。出现 error 行时返回错误。
-func (s *Service) PullImage(ctx context.Context, n *model.Node, ref string, onProgress func(PullMessage)) error {
+// cred 为可选的私有仓库凭据：Username 为空即匿名拉取，凭据仅在本次请求内存活、不落库。
+func (s *Service) PullImage(ctx context.Context, n *model.Node, ref string, cred RegistryCredential, onProgress func(PullMessage)) error {
 	if ref == "" {
 		return errors.New("镜像名不能为空")
 	}
-	err := s.streamImagePull(ctx, n, ref, onProgress)
+	// 仓库地址从镜像引用解析（标签前缀即 registry），匿名时 encodeRegistryAuth 返回空串。
+	cred.Server = registryServerFromReference(ref)
+	authBase64, err := encodeRegistryAuth(cred)
+	if err != nil {
+		return err
+	}
+	err = s.streamImagePull(ctx, n, ref, authBase64, onProgress)
 	s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.pull", "", err)
 	return err
 }
 
 // streamImagePull 拉取镜像的无审计内核：建立 Docker 拉取流并逐行解析 JSON 进度。
 // 审计由上层 PullImage / UpdateImage 各自记录，避免一次更新写出两条审计。
-func (s *Service) streamImagePull(ctx context.Context, n *model.Node, ref string, onProgress func(PullMessage)) error {
+// authBase64 为 Docker API 契约的 base64 注册中心鉴权头，空串表示匿名拉取。
+func (s *Service) streamImagePull(ctx context.Context, n *model.Node, ref, authBase64 string, onProgress func(PullMessage)) error {
 	cli, err := s.manager.Get(ctx, n)
 	if err != nil {
 		return err
 	}
-	rc, err := cli.ImagePull(ctx, ref, image.PullOptions{})
+	rc, err := cli.ImagePull(ctx, ref, image.PullOptions{RegistryAuth: authBase64})
 	if err != nil {
 		return err
 	}
@@ -153,8 +162,13 @@ func (s *Service) streamImagePull(ctx context.Context, n *model.Node, ref string
 //   - 远端无新版本时 Docker 直接返回 up-to-date，前后 ID 相同 → AlreadyLatest=true；
 //   - 标签被移到新镜像时 ID 变化 → Changed=true，旧镜像变为悬空（<none>）但不会被自动删除；
 //   - 已在运行的容器仍持有旧镜像，必须重建容器才会切换到新版本（面板只做拉取，不代用户重建）。
-func (s *Service) UpdateImage(ctx context.Context, n *model.Node, ref string, onProgress func(PullMessage)) (*ImageUpdateResult, error) {
+func (s *Service) UpdateImage(ctx context.Context, n *model.Node, ref string, cred RegistryCredential, onProgress func(PullMessage)) (*ImageUpdateResult, error) {
 	if err := validateUpdateReference(ref); err != nil {
+		return nil, err
+	}
+	cred.Server = registryServerFromReference(ref)
+	authBase64, err := encodeRegistryAuth(cred)
+	if err != nil {
 		return nil, err
 	}
 	cli, err := s.manager.Get(ctx, n)
@@ -169,7 +183,7 @@ func (s *Service) UpdateImage(ctx context.Context, n *model.Node, ref string, on
 		return nil, fmt.Errorf("建立更新前镜像基线失败: %w", err)
 	}
 
-	pullErr := s.streamImagePull(ctx, n, ref, onProgress)
+	pullErr := s.streamImagePull(ctx, n, ref, authBase64, onProgress)
 	if pullErr != nil {
 		s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.update",
 			fmt.Sprintf("old=%s", shortImageID(before.ID)), pullErr)
@@ -231,4 +245,56 @@ func (s *Service) PruneDanglingImages(ctx context.Context, n *model.Node) (*Prun
 		Deleted:        deleted,
 		SpaceReclaimed: report.SpaceReclaimed,
 	}, nil
+}
+
+// ImageTagResult 一次打标签的结果：仅新增本地引用名，不复制层、不产生网络传输。
+type ImageTagResult struct {
+	Source  string `json:"source"`
+	Target  string `json:"target"`
+	ShortID string `json:"short_id"`
+}
+
+// validateTagTarget 校验并归一化打标签的目标引用：
+// 先走通用引用校验，再用 Docker 官方 reference 解析，拒绝非法引用与 digest 锚定
+// （tag 目标必须是 name:tag）；缺省 tag 时按 docker tag CLI 语义补 :latest，短名归一为全名。
+func validateTagTarget(target string) (string, error) {
+	target = strings.TrimSpace(target)
+	if err := validateImageReference(target); err != nil {
+		return "", err
+	}
+	if strings.Contains(target, "@") {
+		return "", errors.New("目标引用不能是 digest 锚定（repo@sha256:...），请使用 name:tag 形式")
+	}
+	named, err := reference.ParseNormalizedNamed(target)
+	if err != nil {
+		return "", fmt.Errorf("目标镜像引用不合法: %w", err)
+	}
+	// TagNameOnly 对无 tag 引用补 :latest，与 docker tag CLI 行为一致。
+	return reference.TagNameOnly(named).String(), nil
+}
+
+// TagImage 给节点上已有镜像追加一个本地引用名（docker tag 语义）：
+// 仅在本地元数据上新增/重指标签，不复制镜像层、不产生网络传输、不推送仓库；
+// 目标标签已存在时会被重新指向源镜像（与 docker tag 的覆盖语义一致），悬空镜像也可借此补名。
+func (s *Service) TagImage(ctx context.Context, n *model.Node, source, target string) (*ImageTagResult, error) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return nil, errors.New("源镜像 ID 不能为空")
+	}
+	normalized, err := validateTagTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	cli, err := s.manager.Get(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+	if err := cli.ImageTag(ctx, source, normalized); err != nil {
+		s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, source, "image.tag",
+			fmt.Sprintf("target=%s", normalized), err)
+		return nil, err
+	}
+	s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, source, "image.tag",
+		fmt.Sprintf("target=%s", normalized), nil)
+	return &ImageTagResult{Source: source, Target: normalized, ShortID: shortImageID(source)}, nil
 }

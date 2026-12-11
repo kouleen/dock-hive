@@ -3,7 +3,7 @@
 // - 项目级启动/停止/重启走 SDK，逐容器驱动，不解析 YAML；
 // - up/down/pull/config 走 SSH compose CLI，仅 SSH 节点可用，非 SSH 节点按钮置灰并说明原因。
 // 所有外部输入在后端经白名单 + shellQuote 转义；前端仅做绝对路径的前置提示，不承担安全边界。
-import { api, eventSourceURL } from '../api.js';
+import { api, eventSourceURL, getToken, handleUnauthorized } from '../api.js';
 import { openModal, confirmDialog, toast, escapeHTML, downloadText } from '../ui.js';
 import { currentNode } from '../store.js';
 import { hasPermission } from '../auth.js';
@@ -274,6 +274,37 @@ function orchestrateModal(node, project, envFile = '') {
   });
 }
 
+// confirmPullWithAuth compose pull 专用确认弹窗：在确认文案之外提供可选私有仓库凭据。
+// 与镜像页拉取同一口径——不填仓库地址（后端从 compose 文件的 image 自动解析 registry），
+// 用户名留空即匿名；返回 {confirmed, username, password}，取消时 confirmed=false。
+function confirmPullWithAuth(meta, node, project, envFile) {
+  return new Promise((resolve) => {
+    const body = document.createElement('div');
+    body.innerHTML = `
+      <p style="margin:0 0 12px">确认在节点「${escapeHTML(node.name)}」对项目「${escapeHTML(project)}」执行【${escapeHTML(meta.label)}】？<br/>${escapeHTML(meta.desc)}${envFile ? `<br/>将加载环境文件：${escapeHTML(envFile)}` : ''}</p>
+      <label class="field"><span>私有仓库凭据<span class="hint">可选；用户名留空即匿名拉取，仓库地址按 compose 文件中的镜像自动识别；凭据仅用于本次请求，面板不会保存，远端登录态写入临时目录并在命令结束后自动删除</span></span>
+        <div class="editor-path-row">
+          <input id="cpPullUsername" placeholder="用户名" autocomplete="off"/>
+          <input id="cpPullPassword" type="password" placeholder="密码 / 令牌" autocomplete="new-password"/>
+        </div>
+      </label>`;
+    const footer = document.createElement('div');
+    footer.style.display = 'flex';
+    footer.style.gap = '10px';
+    footer.innerHTML = `
+      <button class="btn" data-act="cancel">取消</button>
+      <button class="btn btn-primary" data-act="ok">${escapeHTML(meta.label)}</button>`;
+    const modal = openModal({ title: meta.label, body, footer });
+    const finish = (result) => { modal.close(); resolve(result); };
+    footer.querySelector('[data-act=cancel]').onclick = () => finish({ confirmed: false });
+    footer.querySelector('[data-act=ok]').onclick = () => finish({
+      confirmed: true,
+      username: body.querySelector('#cpPullUsername').value.trim(),
+      password: body.querySelector('#cpPullPassword').value,
+    });
+  });
+}
+
 // runCLI 校验输入并下发 SSH compose 命令，动作经后端白名单二次校验。
 async function runCLI(node, projectName, action, form, modal) {
   const errBox = form.querySelector('#cfError');
@@ -301,16 +332,36 @@ async function runCLI(node, projectName, action, form, modal) {
     .split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
 
   const meta = CLI_ACTIONS[action];
-  const confirmed = await confirmDialog({
-    title: meta.label,
-    content: `确认在节点「${node.name}」对项目「${project || projectName}」执行【${meta.label}】？\n${meta.desc}${envFile ? `\n将加载环境文件：${envFile}` : ''}`,
-    danger: meta.danger, confirmText: meta.label,
-  });
-  if (!confirmed) return;
+  // pull 走带可选仓库凭据的自定义弹窗；up/down/config 保持原确认框。
+  let auth = { confirmed: false };
+  if (action === 'pull') {
+    auth = await confirmPullWithAuth(meta, node, project || projectName, envFile);
+  } else {
+    auth.confirmed = await confirmDialog({
+      title: meta.label,
+      content: `确认在节点「${node.name}」对项目「${project || projectName}」执行【${meta.label}】？\n${meta.desc}${envFile ? `\n将加载环境文件：${envFile}` : ''}`,
+      danger: meta.danger, confirmText: meta.label,
+    });
+  }
+  if (!auth.confirmed) return;
+
+  const payload = { action, project, files, env_file: envFile, services };
+  // 仅 pull 且填写用户名时附带凭据，匿名拉取请求体与旧版完全一致。
+  if (action === 'pull' && auth.username) {
+    payload.username = auth.username;
+    payload.password = auth.password;
+  }
+
+  // pull 走 SSE 流式弹窗：SSH stdout 逐行实时滚动，不再阻塞到命令结束才回显。
+  // up/down/config 输出短、实时性诉求弱，保持原阻塞 JSON 路径。
+  if (action === 'pull') {
+    runPullStreamModal(node, project || projectName, payload, meta);
+    return;
+  }
 
   const loading = openModal({ title: `执行中 · ${meta.label}`, body: '<div class="loading">命令正在节点上执行，请稍候…</div>' });
   try {
-    const result = await api.post(`/nodes/${node.id}/compose/action`, { action, project, files, env_file: envFile, services });
+    const result = await api.post(`/nodes/${node.id}/compose/action`, payload);
     loading.close();
     modal.close();
     showResultModal(`${meta.label} · ${project || projectName}`, result);
@@ -320,6 +371,127 @@ async function runCLI(node, projectName, action, form, modal) {
   } catch (err) {
     loading.close();
     toast(err.message, 'error', 6000);
+  }
+}
+
+// MAX_PULL_LOG_LINES 流式 pull 日志区 DOM 行数上限，与构建日志同口径防膨胀。
+const MAX_PULL_LOG_LINES = 2000;
+
+// streamComposePull 裸 fetch 读取 compose pull 的 SSE 流（EventSource 不支持 POST/自定义头），
+// 帧协议与镜像拉取一致：progress 每行文本、done 完整结果、error 前置失败。
+async function streamComposePull(nodeID, payload, onLine, signal) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const resp = await fetch(`/api/nodes/${nodeID}/compose/action/stream`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (resp.status === 401) {
+    handleUnauthorized();
+    throw new Error('登录已失效，请重新登录');
+  }
+  if (!resp.ok || !resp.body) {
+    let msg = `HTTP ${resp.status}`;
+    try { msg = (await resp.json()).message || msg; } catch { /* 非 JSON 响应 */ }
+    throw new Error(msg);
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split('\n\n');
+    buffer = frames.pop() || '';
+    for (const frame of frames) {
+      const event = /event: (\w+)/.exec(frame)?.[1];
+      const data = /data: (.*)/.exec(frame)?.[1];
+      if (!event || !data) continue;
+      if (event === 'progress') {
+        const msg = JSON.parse(data);
+        if (msg.line) onLine(msg.line);
+      } else if (event === 'error') {
+        throw new Error(JSON.parse(data).message || '命令执行失败');
+      } else if (event === 'done') {
+        return JSON.parse(data);
+      }
+    }
+  }
+  throw new Error('连接意外结束，未收到完成帧');
+}
+
+// runPullStreamModal compose pull 实时日志弹窗：状态条 + 终端日志区逐行滚动，
+// 「取消拉取」经 AbortController 断开 SSE，后端 ctx 看门狗随之终止远端 pull 进程。
+async function runPullStreamModal(node, projectName, payload, meta) {
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <div class="result-status" id="cpsStatus">⏳ 正在节点「${escapeHTML(node.name)}」上拉取镜像，输出实时滚动…</div>
+    <pre class="log-pre cmd" id="cpsCmd" hidden style="margin:12px 0"></pre>
+    <div class="log-box" id="cpsLog" style="height:46vh"></div>`;
+  const footer = document.createElement('div');
+  footer.className = 'modal-footer-actions';
+  const cancelBtn = document.createElement('button');
+  cancelBtn.className = 'btn';
+  cancelBtn.type = 'button';
+  cancelBtn.textContent = '取消拉取';
+  footer.append(cancelBtn);
+  const modal = openModal({ title: `${meta.label} · ${projectName}`, body, wide: true, footer });
+
+  const statusEl = body.querySelector('#cpsStatus');
+  const cmdEl = body.querySelector('#cpsCmd');
+  const logBox = body.querySelector('#cpsLog');
+  const appendLine = (text, cls = '') => {
+    const div = document.createElement('div');
+    div.className = 'log-line ' + cls;
+    div.textContent = text;
+    logBox.appendChild(div);
+    while (logBox.childElementCount > MAX_PULL_LOG_LINES) logBox.firstElementChild.remove();
+    logBox.scrollTop = logBox.scrollHeight;
+  };
+
+  const controller = new AbortController();
+  let aborted = false;
+  cancelBtn.onclick = () => {
+    aborted = true;
+    controller.abort();
+    cancelBtn.disabled = true;
+    statusEl.className = 'result-status fail';
+    statusEl.textContent = '⏹ 已发起取消，正在终止节点上的拉取进程…';
+  };
+
+  try {
+    const result = await streamComposePull(node.id, payload, appendLine, controller.signal);
+    if (result.command) {
+      cmdEl.hidden = false;
+      cmdEl.textContent = result.command;
+    }
+    if (result.success) {
+      statusEl.className = 'result-status ok';
+      statusEl.textContent = '✅ 执行成功';
+      toast(`${meta.label} 执行成功`, 'success');
+    } else {
+      statusEl.className = 'result-status fail';
+      statusEl.textContent = '❌ 命令返回非零退出码，请查看输出';
+      if (result.error) appendLine('✗ ' + result.error, 'stderr');
+      toast(`${meta.label} 执行失败，请查看输出`, 'error', 6000);
+    }
+    loadAll();
+  } catch (err) {
+    if (aborted || err.name === 'AbortError') {
+      toast('已取消拉取', 'info');
+    } else {
+      statusEl.className = 'result-status fail';
+      statusEl.textContent = '❌ ' + err.message;
+      toast(err.message, 'error', 6000);
+    }
+  } finally {
+    cancelBtn.textContent = '关闭';
+    cancelBtn.disabled = false;
+    cancelBtn.onclick = () => modal.close();
   }
 }
 

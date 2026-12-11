@@ -1,11 +1,19 @@
 package service
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/api/types"
+
+	"github.com/kouleen/dock-hive/internal/config"
+	"github.com/kouleen/dock-hive/internal/dockclient"
+	"github.com/kouleen/dock-hive/internal/event"
+	"github.com/kouleen/dock-hive/internal/model"
+	"github.com/kouleen/dock-hive/internal/store"
 )
 
 // TestShellQuote 单引号转义必须把内部单引号拆成 '\”，且整体被单引号包裹，
@@ -468,5 +476,211 @@ func TestComposeLineSplitter(t *testing.T) {
 	w.FlushRemainder()
 	if len(got) != 2 {
 		t.Fatalf("空残余不应再输出，got=%v", got)
+	}
+}
+
+// TestExtractRegistryHosts 从 compose YAML 静态识别 registry：显式前缀原样、
+// Hub 短名归一空串、插值变量跳过、引号兼容、去重保序、非法引用跳过。
+func TestExtractRegistryHosts(t *testing.T) {
+	yaml := `
+services:
+  web:
+    image: ghcr.io/kouleen/app:v1
+  db:
+    image: "nginx:1.27"
+  cache:
+    image: 'library/redis:7-alpine'
+  reg:
+    image: registry.example.com:5000/team/api:latest
+  dup:
+    image: ghcr.io/kouleen/other:v2
+  var1:
+    image: ${IMAGE}:latest
+  var2:
+    image: $REGISTRY/x:y
+  bad:
+    image: "INVALID UPPER:tag"
+`
+	got := extractRegistryHosts(yaml)
+	want := []string{"ghcr.io", "", "registry.example.com:5000"}
+	if len(got) != len(want) {
+		t.Fatalf("hosts=%v, want=%v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("hosts[%d]=%q, want=%q（全量=%v）", i, got[i], want[i], got)
+		}
+	}
+
+	if hosts := extractRegistryHosts("image: onlyhub:1"); len(hosts) != 1 || hosts[0] != "" {
+		t.Fatalf("纯 Hub 短名应归一为空串，got=%v", hosts)
+	}
+	if hosts := extractRegistryHosts("image: ${ONLY}"); hosts != nil {
+		t.Fatalf("纯插值条目应跳过，got=%v", hosts)
+	}
+	if hosts := extractRegistryHosts(""); hosts != nil {
+		t.Fatalf("空文本应返回 nil，got=%v", hosts)
+	}
+}
+
+// TestBuildComposePullAuthCommand 凭据拉取命令的安全结构：临时 HOME 隔离、stdin 喂密码、
+// 脱敏版不含密码、Hub 省略 registry、非法密码与非 pull 动作被拒。
+func TestBuildComposePullAuthCommand(t *testing.T) {
+	base := ComposeActionInput{
+		Action:   "pull",
+		Project:  "frp",
+		Files:    []string{"/opt/app/compose.yml"},
+		Services: []string{"web"},
+		Username: "kouleen",
+		Password: "s3cr3t-token",
+	}
+
+	t.Run("显式 registry 完整结构与脱敏", func(t *testing.T) {
+		full, safe, err := buildComposePullAuthCommand("docker compose", base, []string{"ghcr.io"})
+		if err != nil {
+			t.Fatalf("构造失败: %v", err)
+		}
+		mustContain := []string{
+			"set -e",
+			`AUTH_DIR=$(mktemp -d)`,
+			`trap 'rm -rf "$AUTH_DIR"' EXIT`,
+			`HOME="$AUTH_DIR" docker login 'ghcr.io' -u 'kouleen' --password-stdin <<'` + composeAuthHereDoc + "'",
+			"s3cr3t-token",
+			`HOME="$AUTH_DIR" docker compose -p 'frp' -f '/opt/app/compose.yml' pull 'web'`,
+		}
+		for _, frag := range mustContain {
+			if !strings.Contains(full, frag) {
+				t.Errorf("执行版缺少片段 %q\n完整命令:\n%s", frag, full)
+			}
+		}
+		if strings.Contains(safe, "s3cr3t-token") {
+			t.Fatalf("脱敏版不得包含密码，safe=\n%s", safe)
+		}
+		if !strings.Contains(safe, "***") {
+			t.Fatalf("脱敏版应以 *** 占位，safe=\n%s", safe)
+		}
+		// 脱敏版除密码行外结构应与执行版一致。
+		if !strings.Contains(safe, `docker login 'ghcr.io'`) || !strings.Contains(safe, "pull 'web'") {
+			t.Fatalf("脱敏版结构缺失，safe=\n%s", safe)
+		}
+	})
+
+	t.Run("Docker Hub 省略 registry 参数", func(t *testing.T) {
+		full, _, err := buildComposePullAuthCommand("docker compose", base, nil)
+		if err != nil {
+			t.Fatalf("构造失败: %v", err)
+		}
+		if strings.Contains(full, "docker login ''") {
+			t.Fatalf("Hub 登录不应带空引号 registry: %s", full)
+		}
+		if !strings.Contains(full, `docker login -u 'kouleen'`) {
+			t.Fatalf("Hub 应省略 registry 直接 login: %s", full)
+		}
+	})
+
+	t.Run("多 registry 逐个登录且去重输入保留顺序", func(t *testing.T) {
+		full, _, err := buildComposePullAuthCommand("docker-compose", base,
+			[]string{"ghcr.io", "", "registry.example.com:5000"})
+		if err != nil {
+			t.Fatalf("构造失败: %v", err)
+		}
+		if strings.Count(full, "docker login") != 3 {
+			t.Fatalf("三个 registry 应产生三条 login，got:\n%s", full)
+		}
+		if !strings.Contains(full, "docker-compose -p 'frp'") {
+			t.Fatalf("V1 binary 应原样透传到 pull 命令: %s", full)
+		}
+	})
+
+	t.Run("密码安全校验", func(t *testing.T) {
+		bad := base
+		bad.Password = "line1\nline2"
+		if _, _, err := buildComposePullAuthCommand("docker compose", bad, []string{"ghcr.io"}); err == nil {
+			t.Fatal("含换行的密码必须拒绝")
+		}
+		bad.Password = "abc" + composeAuthHereDoc + "xyz"
+		if _, _, err := buildComposePullAuthCommand("docker compose", bad, []string{"ghcr.io"}); err == nil {
+			t.Fatal("含 here-doc 定界符的密码必须拒绝")
+		}
+	})
+
+	t.Run("非 pull 动作与空用户名拒绝", func(t *testing.T) {
+		up := base
+		up.Action = "up"
+		if _, _, err := buildComposePullAuthCommand("docker compose", up, nil); err == nil {
+			t.Fatal("非 pull 动作必须拒绝")
+		}
+		noUser := base
+		noUser.Username = "   "
+		if _, _, err := buildComposePullAuthCommand("docker compose", noUser, nil); err == nil {
+			t.Fatal("空用户名必须拒绝")
+		}
+	})
+
+	t.Run("用户名 shell 注入被转义", func(t *testing.T) {
+		evil := base
+		evil.Username = "a'; rm -rf /; echo '"
+		full, safe, err := buildComposePullAuthCommand("docker compose", evil, []string{"ghcr.io"})
+		if err != nil {
+			t.Fatalf("构造失败: %v", err)
+		}
+		if strings.Contains(full, "rm -rf /;") && !strings.Contains(full, `'\''`) {
+			t.Fatalf("用户名中的单引号必须经 shellQuote 转义:\n%s", full)
+		}
+		if strings.Contains(safe, "s3cr3t-token") {
+			t.Fatal("脱敏版仍泄露密码")
+		}
+	})
+}
+
+// TestDedupStrings 跨文件 registry 合并去重保持首次出现顺序。
+func TestDedupStrings(t *testing.T) {
+	got := dedupStrings([]string{"ghcr.io", "", "ghcr.io", "a.io", ""})
+	want := []string{"ghcr.io", "", "a.io"}
+	if len(got) != len(want) {
+		t.Fatalf("got=%v want=%v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got=%v want=%v", got, want)
+		}
+	}
+}
+
+// TestRunComposeCLIStreamGuards 流式 pull 的前置守卫必须在建立任何 SSH 通道前拒绝：
+// 非 pull 动作、非 SSH 节点两类，且 onLine 回调一次都不能被触发。
+// 真实 SSH 流式链路开发机无 Docker/SSH 无法端到端覆盖，守卫逻辑在此独立验证。
+func TestRunComposeCLIStreamGuards(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/compose-stream.db")
+	if err != nil {
+		t.Fatalf("打开测试库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	svc := New(&config.Config{SessionTTL: time.Hour, ComposeTimeout: 30 * time.Second},
+		st, dockclient.NewManager(nil), event.New())
+
+	lineCalled := false
+	onLine := func(string) { lineCalled = true }
+
+	t.Run("非pull动作被拒绝", func(t *testing.T) {
+		_, err := svc.RunComposeCLIStream(context.Background(),
+			&model.Node{Mode: model.NodeModeSSH},
+			ComposeActionInput{Action: "up"}, onLine)
+		if err == nil || !strings.Contains(err.Error(), "流式执行仅支持 pull") {
+			t.Fatalf("期望流式仅限 pull 的守卫错误，got=%v", err)
+		}
+	})
+
+	t.Run("非SSH节点被拒绝", func(t *testing.T) {
+		_, err := svc.RunComposeCLIStream(context.Background(),
+			&model.Node{Mode: model.NodeModeLocal},
+			ComposeActionInput{Action: "pull"}, onLine)
+		if err == nil || !strings.Contains(err.Error(), "非 SSH 接入") {
+			t.Fatalf("期望非 SSH 节点守卫错误，got=%v", err)
+		}
+	})
+
+	if lineCalled {
+		t.Fatal("守卫路径不应触发任何 onLine 回调")
 	}
 }

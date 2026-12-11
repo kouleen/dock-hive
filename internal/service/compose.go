@@ -1,16 +1,19 @@
 package service
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/distribution/reference"
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/pkg/stdcopy"
@@ -29,6 +32,10 @@ const (
 
 // defaultComposeLogTail 项目日志每个容器默认拉取的尾部行数，避免全量日志撑爆响应体。
 const defaultComposeLogTail = 200
+
+// maxComposeStreamOutput 流式 pull 在面板侧累积的输出上限（仅用于结束帧回显，
+// 实时行不受此限——每行即时经 SSE 推走），防止异常刷屏把结果体撑大。
+const maxComposeStreamOutput = 1 << 20
 
 // projectLifecycleActions SDK 项目级生命周期动作白名单（不依赖主机 shell，四种节点模式通用）。
 var projectLifecycleActions = map[string]bool{
@@ -103,6 +110,11 @@ type ComposeActionInput struct {
 	EnvFile  string   `json:"env_file"`
 	Services []string `json:"services"`
 	Tail     int      `json:"tail"`
+	// 可选私有仓库凭据，仅 pull 动作生效：Username 留空即匿名拉取，走节点已有 docker login 状态。
+	// 仓库地址不让用户手填，由后端从 compose 文件的 image 字段自动解析；
+	// 凭据仅在本次请求内存活，不入库不入审计，远端登录态写入 mktemp 临时目录并在命令结束时清理。
+	Username string `json:"username"`
+	Password string `json:"password"`
 }
 
 // ComposeCommandResult 一次 compose 动作的执行结果。命令只要真正下发执行，
@@ -183,6 +195,117 @@ func buildComposeCommand(binary string, in ComposeActionInput) (string, error) {
 		b.WriteString(shellQuote(strings.TrimSpace(svc)))
 	}
 	return b.String(), nil
+}
+
+// composeAuthHereDoc 是向 docker login --password-stdin 喂密码的 here-doc 定界符。
+// 单引号定界符阻止 shell 对密码内容做变量/命令替换；密码不得包含该定界符串。
+const composeAuthHereDoc = "DOCKHIVE_REG_AUTH_EOF"
+
+// composeImageLineRe 匹配 YAML 中的 image 字段，兼容缩进与单/双引号：
+//
+//	image: ghcr.io/kouleen/app:v1
+//	image: "nginx:1.27"
+var composeImageLineRe = regexp.MustCompile(`(?m)^\s*image:\s*['"]?([^\s'"]+)['"]?\s*$`)
+
+// extractRegistryHosts 从 compose YAML 文本中提取所有镜像引用对应的 registry 主机，去重保序。
+// 规则：
+//   - 含 $ 的条目（compose 变量插值，如 ${IMAGE}、$REGISTRY/app）无法静态解析，跳过；
+//   - 显式 registry 前缀（含端口）原样返回，如 ghcr.io、registry.example.com:5000；
+//   - Docker Hub 短名（nginx:1.27、library/redis:7）归一为空串——CLI 执行 docker login
+//     时省略 registry 参数即表示 Hub，避免把 docker.io 这种 API 口径传给 CLI；
+//   - 非法引用静默跳过，不阻断整体识别。
+func extractRegistryHosts(yamlText string) []string {
+	matches := composeImageLineRe.FindAllStringSubmatch(yamlText, -1)
+	seen := make(map[string]bool)
+	var hosts []string
+	for _, m := range matches {
+		ref := strings.TrimSpace(m[1])
+		if ref == "" || strings.Contains(ref, "$") {
+			continue
+		}
+		named, err := reference.ParseNormalizedNamed(ref)
+		if err != nil {
+			continue
+		}
+		host := reference.Domain(named)
+		if host == "docker.io" {
+			host = ""
+		}
+		if !seen[host] {
+			seen[host] = true
+			hosts = append(hosts, host)
+		}
+	}
+	return hosts
+}
+
+// dedupStrings 跨多个 compose 文件的 registry 识别结果再做一次去重，保持首次出现顺序。
+func dedupStrings(items []string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		if !seen[it] {
+			seen[it] = true
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// buildComposePullAuthCommand 为带私有仓库凭据的 compose pull 构造一次性 shell 脚本。
+// 安全设计：
+//  1. mktemp 建独立 HOME 目录，docker login 与 compose 都经 HOME 重定向使用它，
+//     绝不污染节点真实 ~/.docker/config.json，trap EXIT 保证任何退出路径都清理；
+//  2. 密码经 here-doc 走 --password-stdin，不出现在进程 argv（ps 不可见）；
+//  3. 用户名/registry 一律 shellQuote 转义；密码拒绝换行/空字节/定界符串；
+//  4. 返回 full（实际执行，含密码）与 safe（回显/审计，密码替换为 ***）两个版本，
+//     调用方必须只把 safe 写入 ComposeCommandResult.Command 与审计日志。
+//
+// hosts 为空时登录 Docker Hub（login 省略 registry 参数）。
+func buildComposePullAuthCommand(binary string, in ComposeActionInput, hosts []string) (full, safe string, err error) {
+	if in.Action != "pull" {
+		return "", "", fmt.Errorf("仓库凭据仅支持 pull 动作，当前动作: %s", in.Action)
+	}
+	if strings.TrimSpace(in.Username) == "" {
+		return "", "", errors.New("仓库用户名不能为空")
+	}
+	if strings.ContainsAny(in.Password, "\n\r\x00") || strings.Contains(in.Password, composeAuthHereDoc) {
+		return "", "", errors.New("仓库密码包含换行或非法字符，无法经 stdin 安全传递")
+	}
+	base, err := buildComposeCommand(binary, in)
+	if err != nil {
+		return "", "", err
+	}
+	if len(hosts) == 0 {
+		// 全部是 Hub 短名或变量插值无法识别时，回退 Docker Hub 登录。
+		hosts = []string{""}
+	}
+
+	var fb, sb strings.Builder
+	// 前缀不含任何敏感信息，两版一致。
+	fmt.Fprintln(&fb, "set -e")
+	fmt.Fprintln(&fb, `AUTH_DIR=$(mktemp -d)`)
+	fmt.Fprintln(&fb, `trap 'rm -rf "$AUTH_DIR"' EXIT`)
+	sb.WriteString(fb.String())
+
+	for _, host := range hosts {
+		loginLine := `HOME="$AUTH_DIR" docker login`
+		if host != "" {
+			loginLine += " " + shellQuote(host)
+		}
+		loginLine += " -u " + shellQuote(strings.TrimSpace(in.Username)) +
+			" --password-stdin <<'" + composeAuthHereDoc + "'"
+		fmt.Fprintln(&fb, loginLine)
+		fmt.Fprintln(&fb, in.Password)
+		fmt.Fprintln(&fb, composeAuthHereDoc)
+
+		fmt.Fprintln(&sb, loginLine)
+		fmt.Fprintln(&sb, "***")
+		fmt.Fprintln(&sb, composeAuthHereDoc)
+	}
+	fmt.Fprintf(&fb, `HOME="$AUTH_DIR" %s`+"\n", base)
+	fmt.Fprintf(&sb, `HOME="$AUTH_DIR" %s`+"\n", base)
+	return fb.String(), sb.String(), nil
 }
 
 // splitConfigFiles 解析 config_files label：该值为逗号分隔的绝对路径，可能含空格。
@@ -351,6 +474,28 @@ func (s *Service) ListComposeServices(ctx context.Context, n *model.Node, projec
 	return extractComposeServices(list, project), nil
 }
 
+// prepareComposeCommand 构造实际执行的 shell 命令与脱敏版命令（供回显/审计），
+// 阻塞执行与流式执行共用同一构造逻辑：
+// pull 且带用户名时走私有仓库凭据链路（读 compose 文件解析 registry + 临时 HOME 登录脚本），
+// 其余动作/匿名拉取走标准 compose 命令。
+func (s *Service) prepareComposeCommand(ctx context.Context, n *model.Node, binary string, in ComposeActionInput) (cmd, safeCmd string, err error) {
+	useRegistryAuth := in.Action == "pull" && strings.TrimSpace(in.Username) != ""
+	if !useRegistryAuth {
+		cmd, err = buildComposeCommand(binary, in)
+		return cmd, cmd, err
+	}
+	var hosts []string
+	for _, f := range in.Files {
+		view, readErr := s.ReadComposeFile(ctx, n, f)
+		if readErr != nil {
+			return "", "", fmt.Errorf("读取 compose 文件以识别镜像仓库失败: %w", readErr)
+		}
+		hosts = append(hosts, extractRegistryHosts(view.Content)...)
+	}
+	hosts = dedupStrings(hosts)
+	return buildComposePullAuthCommand(binary, in, hosts)
+}
+
 // RunComposeCLI 在 SSH 节点上执行 compose 编排命令（up/down/pull/config）。
 // 命令构造走白名单 + shellQuote 转义；非 SSH 节点或未安装 compose 时返回明确的 Go error。
 // 命令一旦实际执行，退出码非零不转成 Go error，而写入 result.Error 供前端回显诊断。
@@ -362,7 +507,7 @@ func (s *Service) RunComposeCLI(ctx context.Context, n *model.Node, in ComposeAc
 	if binary == "" {
 		return nil, errors.New("节点上未检测到 docker compose（V2）或 docker-compose（V1），请先在节点安装后重试")
 	}
-	cmd, err := buildComposeCommand(binary, in)
+	cmd, safeCmd, err := s.prepareComposeCommand(ctx, n, binary, in)
 	if err != nil {
 		return nil, err
 	}
@@ -372,7 +517,7 @@ func (s *Service) RunComposeCLI(ctx context.Context, n *model.Node, in ComposeAc
 	output, runErr := s.manager.RunCommandContext(execCtx, n, cmd)
 	result := &ComposeCommandResult{
 		Action:  in.Action,
-		Command: cmd,
+		Command: safeCmd,
 		Output:  output,
 		Success: runErr == nil,
 		Mode:    "cli",
@@ -380,7 +525,7 @@ func (s *Service) RunComposeCLI(ctx context.Context, n *model.Node, in ComposeAc
 	if runErr != nil {
 		// 上下文超时/取消属基础设施故障，直接作为 error 返回；其余为 compose 退出码非零，归入结果回显。
 		if execCtx.Err() != nil {
-			s.recordComposeAudit(ctx, n, in, cmd, runErr)
+			s.recordComposeAudit(ctx, n, in, safeCmd, runErr)
 			return result, runErr
 		}
 		result.Error = runErr.Error()
@@ -388,8 +533,81 @@ func (s *Service) RunComposeCLI(ctx context.Context, n *model.Node, in ComposeAc
 	}
 	// config 为只读校验，不写审计；up/down/pull 属变更动作落审计。
 	if in.Action != "config" {
-		s.recordComposeAudit(ctx, n, in, cmd, runErr)
+		s.recordComposeAudit(ctx, n, in, safeCmd, runErr)
 	}
+	return result, nil
+}
+
+// RunComposeCLIStream 在 SSH 节点上流式执行 compose pull：stdout 经 RunCommandStream
+// 逐行读出并通过 onLine 实时回调（handler 转 SSE 推送），不再等命令结束才一次性回显。
+// 非交互 SSH 没有 PTY，compose 在管道下输出纯文本进度行（Pulling/Downloading/Extract/Pull complete），
+// 逐行推送即可看清每一步；终端里靠回车刷新的动态百分比条依赖 TTY，此通道天然不产生。
+// 命令退出码非零不转 Go error，写入 result.Error；仅上下文取消/超时等基础设施故障返回 error。
+// 输出另有 1 MiB 有界累积用于结束帧回显，实时行不受限；凭据链路与阻塞路径完全同源。
+func (s *Service) RunComposeCLIStream(ctx context.Context, n *model.Node, in ComposeActionInput, onLine func(string)) (*ComposeCommandResult, error) {
+	if in.Action != "pull" {
+		return nil, fmt.Errorf("流式执行仅支持 pull 动作，当前动作: %s", in.Action)
+	}
+	if n.Mode != model.NodeModeSSH {
+		return nil, errors.New("当前节点非 SSH 接入，没有主机 shell 通道，不支持 compose 编排")
+	}
+	binary := s.detectComposeBinary(ctx, n)
+	if binary == "" {
+		return nil, errors.New("节点上未检测到 docker compose（V2）或 docker-compose（V1），请先在节点安装后重试")
+	}
+	cmd, safeCmd, err := s.prepareComposeCommand(ctx, n, binary, in)
+	if err != nil {
+		return nil, err
+	}
+	execCtx, cancel := context.WithTimeout(ctx, s.cfg.ComposeTimeout)
+	defer cancel()
+
+	stream, err := s.manager.RunCommandStream(execCtx, n, cmd)
+	if err != nil {
+		return nil, err
+	}
+	var output strings.Builder
+	truncated := false
+	scanner := bufio.NewScanner(stream)
+	// 单行上限 2 MiB，与镜像推送流扫描器同量级，兼容超长进度行。
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if onLine != nil {
+			onLine(line)
+		}
+		if truncated {
+			continue
+		}
+		if output.Len()+len(line)+1 > maxComposeStreamOutput {
+			truncated = true
+			continue
+		}
+		output.WriteString(line)
+		output.WriteByte('\n')
+	}
+	// Close 阻塞到 SSH Wait 收尾，waitErr 携带退出码与 stderr，是成败的权威结论。
+	closeErr := stream.Close()
+
+	result := &ComposeCommandResult{
+		Action:  in.Action,
+		Command: safeCmd,
+		Output:  output.String(),
+		Success: closeErr == nil,
+		Mode:    "cli-stream",
+	}
+	if closeErr != nil {
+		if execCtx.Err() != nil {
+			s.recordComposeAudit(ctx, n, in, safeCmd, closeErr)
+			return result, fmt.Errorf("命令被上下文终止: %w", closeErr)
+		}
+		result.Error = closeErr.Error()
+		result.Output = strings.TrimSpace(output.String() + "\n" + closeErr.Error())
+	}
+	if truncated {
+		result.Output = strings.TrimSpace(result.Output) + "\n... 输出超过 1 MiB 上限已截断（实时日志已完整推送）"
+	}
+	s.recordComposeAudit(ctx, n, in, safeCmd, closeErr)
 	return result, nil
 }
 

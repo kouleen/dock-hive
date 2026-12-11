@@ -127,6 +127,31 @@ func (h *Handler) runComposeAction(c *gin.Context) {
 	ok(c, result)
 }
 
+// runComposeActionStream 以 SSE 流式执行 compose pull：每行 stdout 实时推一帧 progress，
+// 命令结束推 done（携带完整结果，退出码非零同样走 done 由前端展示 fail 标记）；
+// 仅节点/参数/命令构造等前置失败推 error 帧。帧协议与镜像拉取、构建推送一致。
+func (h *Handler) runComposeActionStream(c *gin.Context) {
+	n, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	var in service.ComposeActionInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		fail(c, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+		return
+	}
+	emit := newSSEEmitter(c)
+	result, err := h.svc.RunComposeCLIStream(c.Request.Context(), n, in, func(line string) {
+		// 客户端断开会导致写失败；忽略写错误，连接关闭由 request ctx 看门狗终止远端命令。
+		_ = emit("progress", gin.H{"line": line})
+	})
+	if err != nil {
+		_ = emit("error", gin.H{"message": err.Error()})
+		return
+	}
+	_ = emit("done", result)
+}
+
 // runProjectAction 执行 SDK 项目级生命周期动作（start/stop/restart），四种接入模式通用。
 func (h *Handler) runProjectAction(c *gin.Context) {
 	n, loaded := h.loadNode(c)

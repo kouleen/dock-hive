@@ -183,7 +183,6 @@ func (h *Handler) pushImage(c *gin.Context) {
 	}
 	var body struct {
 		Reference string `json:"reference"`
-		Registry  string `json:"registry"`
 		Username  string `json:"username"`
 		Password  string `json:"password"`
 		BuildID   uint   `json:"build_id"`
@@ -196,7 +195,6 @@ func (h *Handler) pushImage(c *gin.Context) {
 	emit := newSSEEmitter(c)
 	err := h.svc.PushImage(c.Request.Context(), n, strings.TrimSpace(body.Reference),
 		service.RegistryCredential{
-			Server:   strings.TrimSpace(body.Registry),
 			Username: body.Username,
 			Password: body.Password,
 		}, body.BuildID, func(msg service.BuildMessage) {

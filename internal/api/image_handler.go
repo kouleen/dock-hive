@@ -52,6 +52,10 @@ func (h *Handler) pullImage(c *gin.Context) {
 	}
 	var body struct {
 		Reference string `json:"reference"`
+		// 可选私有仓库凭据：username 留空即匿名拉取，仅请求内存活、不落库。
+		// 仓库地址无需填写，service 从镜像引用前缀自动解析。
+		Username string `json:"username"`
+		Password string `json:"password"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.Reference == "" {
 		fail(c, http.StatusBadRequest, "镜像名 reference 不能为空")
@@ -77,7 +81,10 @@ func (h *Handler) pullImage(c *gin.Context) {
 		return nil
 	}
 
-	err := h.svc.PullImage(c.Request.Context(), n, body.Reference, func(msg service.PullMessage) {
+	err := h.svc.PullImage(c.Request.Context(), n, body.Reference, service.RegistryCredential{
+		Username: body.Username,
+		Password: body.Password,
+	}, func(msg service.PullMessage) {
 		_ = emit("progress", msg)
 	})
 	if err != nil {
@@ -96,6 +103,10 @@ func (h *Handler) updateImage(c *gin.Context) {
 	}
 	var body struct {
 		Reference string `json:"reference"`
+		// 可选私有仓库凭据：username 留空即匿名拉取，仅请求内存活、不落库。
+		// 仓库地址无需填写，service 从镜像引用前缀自动解析。
+		Username string `json:"username"`
+		Password string `json:"password"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil || body.Reference == "" {
 		fail(c, http.StatusBadRequest, "镜像名 reference 不能为空")
@@ -121,7 +132,10 @@ func (h *Handler) updateImage(c *gin.Context) {
 		return nil
 	}
 
-	result, err := h.svc.UpdateImage(c.Request.Context(), n, body.Reference, func(msg service.PullMessage) {
+	result, err := h.svc.UpdateImage(c.Request.Context(), n, body.Reference, service.RegistryCredential{
+		Username: body.Username,
+		Password: body.Password,
+	}, func(msg service.PullMessage) {
 		_ = emit("progress", msg)
 	})
 	if err != nil {
@@ -149,6 +163,29 @@ func (h *Handler) removeImage(c *gin.Context) {
 		return
 	}
 	ok(c, resp)
+}
+
+// tagImage 给节点上已有镜像追加本地引用名（docker tag 语义），挂 image:manage。
+// 请求体 {image_id, target}：image_id 为列表行的镜像 ID，target 为目标 name:tag。
+func (h *Handler) tagImage(c *gin.Context) {
+	n, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	var body struct {
+		ImageID string `json:"image_id"`
+		Target  string `json:"target"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		fail(c, http.StatusBadRequest, "请求体解析失败: "+err.Error())
+		return
+	}
+	result, err := h.svc.TagImage(c.Request.Context(), n, body.ImageID, body.Target)
+	if err != nil {
+		failErr(c, http.StatusBadGateway, err)
+		return
+	}
+	ok(c, result)
 }
 
 func (h *Handler) pruneImages(c *gin.Context) {

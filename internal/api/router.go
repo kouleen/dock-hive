@@ -3,7 +3,9 @@ package api
 
 import (
 	"io/fs"
+	"log"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -115,6 +117,7 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		secured.GET("/nodes/:id/compose/dir", h.requirePermission(auth.PermComposeView), h.listComposeDir)
 		secured.POST("/nodes/:id/compose/file", h.requirePermission(auth.PermComposeManage), h.saveComposeFile)
 		secured.POST("/nodes/:id/compose/action", h.requirePermission(auth.PermComposeManage), h.runComposeAction)
+		secured.POST("/nodes/:id/compose/action/stream", h.requirePermission(auth.PermComposeManage), h.runComposeActionStream)
 		secured.POST("/nodes/:id/compose/project/action", h.requirePermission(auth.PermComposeManage), h.runProjectAction)
 
 		// 镜像管理（镜像名可能含斜杠，删除/详情用查询参数传 imageId 以规避路由通配冲突）。
@@ -122,6 +125,7 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		secured.GET("/nodes/:id/images/inspect", h.requirePermission(auth.PermImageView), h.inspectImage)
 		secured.POST("/nodes/:id/images/pull", h.requirePermission(auth.PermImageManage), h.pullImage)
 		secured.POST("/nodes/:id/images/update", h.requirePermission(auth.PermImageManage), h.updateImage)
+		secured.POST("/nodes/:id/images/tag", h.requirePermission(auth.PermImageManage), h.tagImage)
 		secured.DELETE("/nodes/:id/images", h.requirePermission(auth.PermImageManage), h.removeImage)
 		secured.POST("/nodes/:id/images/prune", h.requirePermission(auth.PermImageManage), h.pruneImages)
 
@@ -175,9 +179,21 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 	return r, nil
 }
 
-// requestLogger 最小化访问日志，后续可替换为结构化 logger。
+// requestLogger 最小访问日志：每个请求结束后输出方法、路径、状态码、耗时与响应字节数，
+// 只记 URL 路径不记 query/body/Authorization，避免把令牌或仓库密码写入 docker logs。
+// 长连接（SSE/follow）在连接结束时落一条日志，可据此判断请求是否真正到达面板、
+// 被哪个中间件/处理器以什么状态结束——是排查浏览器 "Failed to fetch" 一类
+// 传输层故障（请求未到达 vs 到达后失败）的关键证据来源。
 func requestLogger() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		start := time.Now()
 		c.Next()
+		log.Printf("HTTP %s %s -> %d (%s, %d bytes)",
+			c.Request.Method,
+			c.Request.URL.Path,
+			c.Writer.Status(),
+			time.Since(start).Round(time.Millisecond),
+			c.Writer.Size(),
+		)
 	}
 }

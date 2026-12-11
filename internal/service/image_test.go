@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/docker/docker/api/types/image"
+
+	"github.com/kouleen/dock-hive/internal/model"
 )
 
 // TestPruneResultEmptySliceNotNull 锁定清理结果的 JSON 契约：
@@ -53,6 +55,23 @@ func TestShortImageID(t *testing.T) {
 	}
 }
 
+// TestPullUpdateGuardBeforeManager 拉取/更新的入参校验必须先于 docker manager 调用：
+// 本机无 Docker（manager 内无可用 client），携带可选仓库凭据时空引用/非法引用仍要确定性返回校验错误，
+// 既锁定新凭据参数不改变校验顺序，也保证 nil manager 环境下不会 panic。
+func TestPullUpdateGuardBeforeManager(t *testing.T) {
+	_, svc := newBuildTestService(t)
+	node := &model.Node{Name: "pull-guard-node", Mode: model.NodeModeLocal}
+	cred := RegistryCredential{Server: "ghcr.io", Username: "kouleen", Password: "token-123"}
+
+	if err := svc.PullImage(t.Context(), node, "", cred, nil); err == nil ||
+		!strings.Contains(err.Error(), "镜像名") {
+		t.Fatalf("空引用拉取应返回镜像名校验错误，实际 %v", err)
+	}
+	if _, err := svc.UpdateImage(t.Context(), node, "<none>:<none>", cred, nil); err == nil {
+		t.Fatal("悬空引用更新应被 validateUpdateReference 拒绝")
+	}
+}
+
 // TestImageUpdateResultJSON 锁定更新结果的前端契约字段名（snake_case + already_latest 互斥语义）。
 func TestImageUpdateResultJSON(t *testing.T) {
 	r := ImageUpdateResult{
@@ -73,5 +92,60 @@ func TestImageUpdateResultJSON(t *testing.T) {
 		if !strings.Contains(text, key) {
 			t.Fatalf("更新结果 JSON 缺少字段 %s，实际 %s", key, text)
 		}
+	}
+}
+
+// TestValidateTagTarget 打标签目标引用的校验与归一化：
+// 拒绝空/悬空/digest/非法引用；合法引用做 trim、缺省 tag 补 latest、短名归一全名。
+func TestValidateTagTarget(t *testing.T) {
+	reject := []string{
+		"",
+		"   ",
+		"<none>:<none>",
+		"nginx@sha256:abcdef0123456789",
+		"registry.example.com/app@sha256:deadbeef",
+		"bad name:v1",      // 含空格
+		"invalid__tag///x", // 非法引用
+	}
+	for _, ref := range reject {
+		if got, err := validateTagTarget(ref); err == nil {
+			t.Fatalf("目标引用 %q 应被拒绝，却归一为 %q", ref, got)
+		}
+	}
+
+	cases := map[string]string{
+		"nginx":                             "docker.io/library/nginx:latest",
+		"  nginx:1.27  ":                    "docker.io/library/nginx:1.27",
+		"library/redis:7":                   "docker.io/library/redis:7",
+		"ghcr.io/kouleen/gateway:v1.2":      "ghcr.io/kouleen/gateway:v1.2",
+		"registry.example.com:5000/app/api": "registry.example.com:5000/app/api:latest",
+	}
+	for in, want := range cases {
+		got, err := validateTagTarget(in)
+		if err != nil {
+			t.Fatalf("目标引用 %q 应放行，实际报错: %v", in, err)
+		}
+		if got != want {
+			t.Errorf("validateTagTarget(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestTagImageGuardBeforeManager 打标签的入参校验必须先于 docker manager 调用：
+// 本机无 Docker（nil manager），空源 ID/非法目标仍要确定性返回校验错误，不能 panic。
+func TestTagImageGuardBeforeManager(t *testing.T) {
+	_, svc := newBuildTestService(t)
+	node := &model.Node{Name: "tag-guard-node", Mode: model.NodeModeLocal}
+
+	if _, err := svc.TagImage(t.Context(), node, "  ", "nginx:v1"); err == nil ||
+		!strings.Contains(err.Error(), "源镜像 ID") {
+		t.Fatalf("空源 ID 应返回校验错误，实际 %v", err)
+	}
+	if _, err := svc.TagImage(t.Context(), node, "sha256:abc", "nginx@sha256:deadbeef"); err == nil ||
+		!strings.Contains(err.Error(), "digest") {
+		t.Fatalf("digest 目标应被拒绝，实际 %v", err)
+	}
+	if _, err := svc.TagImage(t.Context(), node, "sha256:abc", ""); err == nil {
+		t.Fatal("空目标引用应被校验拒绝")
 	}
 }
