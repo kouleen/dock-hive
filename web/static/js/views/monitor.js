@@ -243,8 +243,9 @@ function drawNodeCharts(nodeSeries) {
   const memBox = document.getElementById('chartMem');
   const diskBox = document.getElementById('chartDisk');
   if (cpuBox) {
+    // 非 SSH 节点的 CPU 是运行容器聚合口径，多核叠加可超 100%，用动态百分比量程。
     renderLineChart(cpuBox, {
-      yMax: 100,
+      yMax: 'percent',
       series: [{ name: 'CPU', color: PALETTE[0], points: nodeSeries.map((p) => ({ t: p.t, v: p.cpu })) }],
       formatY: (v) => `${Math.round(v)}%`,
     });
@@ -354,7 +355,10 @@ function drawContainers(containers) {
     if (box) {
       renderLineChart(box, {
         height: 120,
-        yMax: 100,
+        // 容器 CPU 按核数计、多核可超 100%（如 178% ≈ 1.8 核），动态扩档避免峰值被画出绘图区；
+        // 纵轴保底 10% 而非 100%，低负载容器 0~几个百分点的波动不再被压成贴底直线，负载升高仍自动扩档。
+        yMax: 'percent',
+        percentFloor: 10,
         legend: false,
         timeFormat: 'minute',
         xTicks: 3,
@@ -362,7 +366,8 @@ function drawContainers(containers) {
           { name: 'CPU', color: PALETTE[0], points: entry.points.map((p) => ({ t: p.t, v: p.cpu })) },
           { name: '内存', color: PALETTE[1], points: entry.points.map((p) => ({ t: p.t, v: p.mem })) },
         ],
-        formatY: (v) => `${Math.round(v)}%`,
+        // 保底 10% 时五档刻度会出现 2.5/7.5 这类小数：非整数保留一位、整数不带小数点。
+        formatY: (v) => `${Math.round(v * 10) / 10}%`,
       });
     }
   });

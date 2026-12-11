@@ -569,7 +569,17 @@ function openBuildModal(node) {
         if ($('#optPull').checked) form.append('pull_base', '1');
         form.append('platform', $('#optPlatform').value.trim());
         form.append('inline_dockerfile', $('#dockerfileEditor').value);
-        for (const [rel, file] of uploadFiles) form.append('files', file, rel);
+        // Go 1.26 的 multipart 解析按 RFC 7578 对 filename 强制 filepath.Base 消毒，
+        // 相对路径不能再借文件名传输（internal/x.go 会被拍成 x.go）：filename 只放序号，
+        // 目录层级随 paths 普通表单字段上传，后端按下标配对还原。
+        const relPaths = [];
+        let uploadIndex = 0;
+        for (const [rel, file] of uploadFiles) {
+          form.append('files', file, `upload_${uploadIndex}`);
+          relPaths.push(rel);
+          uploadIndex++;
+        }
+        form.append('paths', JSON.stringify(relPaths));
         record = await streamBuildSSE(`/api/nodes/${node.id}/images/build`, form, true, abortCtrl.signal, onFrame);
       }
       appendLog('✓ 构建完成', 'stderr');

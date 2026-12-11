@@ -538,8 +538,22 @@ func (s *Service) RunComposeCLI(ctx context.Context, n *model.Node, in ComposeAc
 	return result, nil
 }
 
-// RunComposeCLIStream 在 SSH 节点上流式执行 compose pull：stdout 经 RunCommandStream
-// 逐行读出并通过 onLine 实时回调（handler 转 SSE 推送），不再等命令结束才一次性回显。
+// withMergedStderr 用子 shell 把远端命令的 stderr 合入 stdout 流。
+// docker compose pull 的全部进度行（Pulling/Downloading/Extract/Pull complete）都写 stderr，
+// 而 RunCommandStream 只转发 stdout，不合并则实时日志窗在成功路径下全程空白。
+// 子 shell 对单行命令与多行登录脚本均生效，退出码原样透传，不影响 Wait 的成败判定。
+// 仅限流式展示通道使用：构建上下文 tar 流若合并 stderr，错误字节会污染 tar 归档，那条链路必须保持原样。
+func withMergedStderr(cmd string) string {
+	return "(" + cmd + ") 2>&1"
+}
+
+// normalizeStreamLine 剥离非 TTY 进度输出残留的回车符；调用方另对空白行跳过，避免黑窗出现无意义空行。
+func normalizeStreamLine(line string) string {
+	return strings.TrimRight(line, "\r")
+}
+
+// RunComposeCLIStream 在 SSH 节点上流式执行 compose pull：远端命令的 stdout+stderr 经子 shell
+// 2>&1 合并后由 RunCommandStream 逐行读出，通过 onLine 实时回调（handler 转 SSE 推送），不再等命令结束才一次性回显。
 // 非交互 SSH 没有 PTY，compose 在管道下输出纯文本进度行（Pulling/Downloading/Extract/Pull complete），
 // 逐行推送即可看清每一步；终端里靠回车刷新的动态百分比条依赖 TTY，此通道天然不产生。
 // 命令退出码非零不转 Go error，写入 result.Error；仅上下文取消/超时等基础设施故障返回 error。
@@ -562,7 +576,8 @@ func (s *Service) RunComposeCLIStream(ctx context.Context, n *model.Node, in Com
 	execCtx, cancel := context.WithTimeout(ctx, s.cfg.ComposeTimeout)
 	defer cancel()
 
-	stream, err := s.manager.RunCommandStream(execCtx, n, cmd)
+	// 子 shell 合并 stderr 后执行；tar 构建上下文走另一条链路，不会带上此重定向。
+	stream, err := s.manager.RunCommandStream(execCtx, n, withMergedStderr(cmd))
 	if err != nil {
 		return nil, err
 	}
@@ -572,7 +587,11 @@ func (s *Service) RunComposeCLIStream(ctx context.Context, n *model.Node, in Com
 	// 单行上限 2 MiB，与镜像推送流扫描器同量级，兼容超长进度行。
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 	for scanner.Scan() {
-		line := scanner.Text()
+		line := normalizeStreamLine(scanner.Text())
+		// 合并 stderr 后可能出现纯空白进度行，跳过以免黑窗被空行稀释。
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
 		if onLine != nil {
 			onLine(line)
 		}
@@ -586,7 +605,7 @@ func (s *Service) RunComposeCLIStream(ctx context.Context, n *model.Node, in Com
 		output.WriteString(line)
 		output.WriteByte('\n')
 	}
-	// Close 阻塞到 SSH Wait 收尾，waitErr 携带退出码与 stderr，是成败的权威结论。
+	// Close 阻塞到 SSH Wait 收尾，waitErr 携带退出码，是成败的权威结论。
 	closeErr := stream.Close()
 
 	result := &ComposeCommandResult{
@@ -596,18 +615,24 @@ func (s *Service) RunComposeCLIStream(ctx context.Context, n *model.Node, in Com
 		Success: closeErr == nil,
 		Mode:    "cli-stream",
 	}
+	var auditErr error
 	if closeErr != nil {
 		if execCtx.Err() != nil {
-			s.recordComposeAudit(ctx, n, in, safeCmd, closeErr)
-			return result, fmt.Errorf("命令被上下文终止: %w", closeErr)
+			// 基础设施故障（超时/客户端取消）作为 Go error 返回；错误文本脱敏，不含远端命令原文。
+			timeoutErr := errors.New("compose pull 被上下文终止（超时或客户端取消）")
+			s.recordComposeAudit(ctx, n, in, safeCmd, timeoutErr)
+			return result, timeoutErr
 		}
-		result.Error = closeErr.Error()
-		result.Output = strings.TrimSpace(output.String() + "\n" + closeErr.Error())
+		// stderr 已合并进实时输出，compose 的错误细节在输出区可见；
+		// 不回显 closeErr——其文本内嵌完整执行命令，凭据模式会带上密码 heredoc。
+		auditErr = errors.New("compose pull 退出码非零，详细错误见上方输出")
+		result.Error = auditErr.Error()
+		result.Output = strings.TrimSpace(output.String())
 	}
 	if truncated {
 		result.Output = strings.TrimSpace(result.Output) + "\n... 输出超过 1 MiB 上限已截断（实时日志已完整推送）"
 	}
-	s.recordComposeAudit(ctx, n, in, safeCmd, closeErr)
+	s.recordComposeAudit(ctx, n, in, safeCmd, auditErr)
 	return result, nil
 }
 

@@ -30,10 +30,27 @@ function fmtMinute(ms) {
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
+// niceCeil 把数值向上取整到 1/2/5×10^n 的整齐刻度，保证纵轴五档标签都是整数。
+// 百分比动态量程靠它容纳多核容器 CPU（178% → 上限 200%，刻度 0/50/100/150/200）。
+function niceCeil(v) {
+  if (!Number.isFinite(v) || v <= 0) return 1;
+  const exp = Math.floor(Math.log10(v));
+  const base = 10 ** exp;
+  const norm = v / base;
+  let step;
+  if (norm <= 1) step = 1;
+  else if (norm <= 2) step = 2;
+  else if (norm <= 5) step = 5;
+  else step = 10;
+  return step * base;
+}
+
 // renderLineChart 在 container 内重绘一张折线图。
 // options:
 //   series   [{ name, color?, points: [{ t: 毫秒时间戳, v: number|null }] }]
-//   yMax     固定纵轴上限（百分比传 100）；null 表示按数据动态计算
+//   yMax     固定纵轴上限（内存百分比传 100）；'percent' 表示百分比动态量程
+//            （保底值由 percentFloor 决定，数据超保底时按整齐刻度自动扩档，适配多核 CPU）；null 按数据最大值 ×1.2
+//   percentFloor 'percent' 模式的纵轴保底值，默认 100；容器迷你图传 10 以放大低负载区间的波动
 //   threshold 可选阈值参考线
 //   formatY  纵轴刻度格式化（字节类传 formatBytes 包装）
 //   height   SVG 高度（像素）
@@ -51,6 +68,8 @@ export function renderLineChart(container, options) {
     timeFormat = 'clock',
     // 时间轴刻度档数，大图 5、迷你卡片 3。
     xTicks = 5,
+    // 'percent' 模式的纵轴保底值：节点 CPU 大图默认 100，容器迷你图传 10 放大低负载波动。
+    percentFloor = 100,
   } = options || {};
 
   container.replaceChildren();
@@ -89,7 +108,16 @@ export function renderLineChart(container, options) {
     return;
   }
 
-  const top = yMax !== null ? yMax : (dataMax <= 0 ? 1 : dataMax * 1.2);
+  // 'percent'：百分比轴按 percentFloor 保底（节点 CPU 大图默认 100，容器迷你图为 10），
+  // 数据超保底时按整齐刻度扩档，多核 CPU 超 100 同样能容纳；数字：固定量程；null：字节类图表按数据最大值 ×1.2 动态。
+  let top;
+  if (yMax === 'percent') {
+    top = niceCeil(Math.max(percentFloor, dataMax));
+  } else if (yMax !== null) {
+    top = yMax;
+  } else {
+    top = dataMax <= 0 ? 1 : dataMax * 1.2;
+  }
   const tSpan = Math.max(1, tMax - tMin);
   const x = (t) => pad.left + ((t - tMin) / tSpan) * plotW;
   const y = (v) => baseline - (v / top) * plotH;

@@ -684,3 +684,51 @@ func TestRunComposeCLIStreamGuards(t *testing.T) {
 		t.Fatal("守卫路径不应触发任何 onLine 回调")
 	}
 }
+
+// TestWithMergedStderr 流式 pull 必须用子 shell 包裹整条命令并重定向 stderr：
+// 单行匿名命令与多行私有仓库登录脚本都要在最外层合并，保证 compose 写在 stderr 的进度行进入 stdout 管道。
+func TestWithMergedStderr(t *testing.T) {
+	t.Run("单行命令", func(t *testing.T) {
+		got := withMergedStderr("docker compose -f '/a/compose.yml' pull")
+		want := "(docker compose -f '/a/compose.yml' pull) 2>&1"
+		if got != want {
+			t.Fatalf("got=%q，期望 %q", got, want)
+		}
+	})
+
+	t.Run("多行登录脚本整体包裹", func(t *testing.T) {
+		script := "set -e\nAUTH_DIR=$(mktemp -d)\nHOME=\"$AUTH_DIR\" docker compose pull\n"
+		got := withMergedStderr(script)
+		if !strings.HasPrefix(got, "(set -e\n") {
+			t.Fatalf("子 shell 必须在脚本最外层开启: %q", got)
+		}
+		if !strings.HasSuffix(got, "\n) 2>&1") {
+			t.Fatalf("重定向必须作用于整个子 shell，got 后缀: %q", got[strings.LastIndex(got, "\n"):])
+		}
+		// here-doc 等内部内容必须原样保留，不能被包裹改写。
+		if !strings.Contains(got, "docker compose pull") {
+			t.Fatalf("脚本内部命令丢失: %q", got)
+		}
+	})
+}
+
+// TestNormalizeStreamLine 非 TTY 进度输出的回车残留必须剥离，普通行原样返回。
+func TestNormalizeStreamLine(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"带尾部回车", "Pulling fs layer\r", "Pulling fs layer"},
+		{"多个回车", "Downloading\r\r", "Downloading"},
+		{"普通行不动", "Pull complete", "Pull complete"},
+		{"纯回车清空", "\r", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := normalizeStreamLine(tc.in); got != tc.want {
+				t.Fatalf("normalizeStreamLine(%q)=%q，期望 %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}

@@ -218,7 +218,9 @@ async function sdkAction(node, project, action) {
 
 // orchestrateModal SSH compose 编排：编辑 compose 文件路径（预填 label 发现值）后选择动作。
 // envFile 可选，由「新建编排项目」向导带入的 .env 绝对路径，映射 compose 顶层 --env-file。
-function orchestrateModal(node, project, envFile = '') {
+// isNew 标记入口来自新建向导：此时项目尚未部署、节点上没有可停止的容器，down 按钮置灰，
+// 从项目列表「编排」入口进入时 isNew=false，四个动作全部可用。
+function orchestrateModal(node, project, envFile = '', isNew = false) {
   const form = document.createElement('div');
   form.innerHTML = `
     <label class="field"><span>Compose 文件路径<span class="hint">节点上的绝对路径，每行一个；多文件按顺序覆盖合并</span></span>
@@ -269,6 +271,11 @@ function orchestrateModal(node, project, envFile = '') {
     btn.className = 'btn btn-sm ' + (meta.danger ? 'btn-danger' : key === 'up' ? 'btn-primary' : '');
     btn.textContent = meta.label;
     btn.title = meta.desc;
+    // 新建入口：项目还没 up 过，down 没有作用对象，置灰并在 title 说明原因，引导先部署。
+    if (isNew && key === 'down') {
+      btn.disabled = true;
+      btn.title = '新建项目尚未部署，节点上没有可停止的容器；请先执行「启动 up -d」';
+    }
     btn.onclick = () => runCLI(node, project.name, key, form, modal);
     actionsBox.appendChild(btn);
   });
@@ -374,11 +381,10 @@ async function runCLI(node, projectName, action, form, modal) {
   }
 }
 
-// MAX_PULL_LOG_LINES 流式 pull 日志区 DOM 行数上限，与构建日志同口径防膨胀。
-const MAX_PULL_LOG_LINES = 2000;
-
 // streamComposePull 裸 fetch 读取 compose pull 的 SSE 流（EventSource 不支持 POST/自定义头），
 // 帧协议与镜像拉取一致：progress 每行文本、done 完整结果、error 前置失败。
+// onLine 回调保留帧消费能力；当前弹窗不再渲染逐行日志，调用方传空函数即可，
+// 流必须读到 done/error 才能拿到最终结论，且连接存活是「取消拉取」能终止远端进程的前提。
 async function streamComposePull(nodeID, payload, onLine, signal) {
   const headers = { 'Content-Type': 'application/json' };
   const token = getToken();
@@ -424,14 +430,16 @@ async function streamComposePull(nodeID, payload, onLine, signal) {
   throw new Error('连接意外结束，未收到完成帧');
 }
 
-// runPullStreamModal compose pull 实时日志弹窗：状态条 + 终端日志区逐行滚动，
-// 「取消拉取」经 AbortController 断开 SSE，后端 ctx 看门狗随之终止远端 pull 进程。
+// runPullStreamModal compose pull 状态弹窗：只保留状态条与浅色命令回显，不再渲染终端式黑色日志框
+// （pull 进度行对操作无决策价值，成败以状态条为准）。SSE 连接仍全程保持——读到 done 才能拿到
+// 最终结论，且「取消拉取」靠 AbortController 断连触发后端 ctx 看门狗终止远端 pull 进程；
+// 失败时 done 帧携带的有界合并输出在浅色错误块回显，诊断信息不丢。
 async function runPullStreamModal(node, projectName, payload, meta) {
   const body = document.createElement('div');
   body.innerHTML = `
-    <div class="result-status" id="cpsStatus">⏳ 正在节点「${escapeHTML(node.name)}」上拉取镜像，输出实时滚动…</div>
-    <pre class="log-pre cmd" id="cpsCmd" hidden style="margin:12px 0"></pre>
-    <div class="log-box" id="cpsLog" style="height:46vh"></div>`;
+    <div class="result-status" id="cpsStatus">⏳ 正在节点「${escapeHTML(node.name)}」上拉取镜像…</div>
+    <pre class="log-pre cmd" id="cpsCmd" hidden style="margin:12px 0 0"></pre>
+    <pre class="log-pre light err" id="cpsErr" hidden style="margin:12px 0 0;max-height:32vh"></pre>`;
   const footer = document.createElement('div');
   footer.className = 'modal-footer-actions';
   const cancelBtn = document.createElement('button');
@@ -443,14 +451,10 @@ async function runPullStreamModal(node, projectName, payload, meta) {
 
   const statusEl = body.querySelector('#cpsStatus');
   const cmdEl = body.querySelector('#cpsCmd');
-  const logBox = body.querySelector('#cpsLog');
-  const appendLine = (text, cls = '') => {
-    const div = document.createElement('div');
-    div.className = 'log-line ' + cls;
-    div.textContent = text;
-    logBox.appendChild(div);
-    while (logBox.childElementCount > MAX_PULL_LOG_LINES) logBox.firstElementChild.remove();
-    logBox.scrollTop = logBox.scrollHeight;
+  const errEl = body.querySelector('#cpsErr');
+  const showErrorBlock = (text) => {
+    errEl.textContent = text;
+    errEl.hidden = false;
   };
 
   const controller = new AbortController();
@@ -464,7 +468,8 @@ async function runPullStreamModal(node, projectName, payload, meta) {
   };
 
   try {
-    const result = await streamComposePull(node.id, payload, appendLine, controller.signal);
+    // 空回调：progress 帧仍被读取消费以驱动流走到 done，但不再逐行渲染。
+    const result = await streamComposePull(node.id, payload, () => {}, controller.signal);
     if (result.command) {
       cmdEl.hidden = false;
       cmdEl.textContent = result.command;
@@ -475,8 +480,8 @@ async function runPullStreamModal(node, projectName, payload, meta) {
       toast(`${meta.label} 执行成功`, 'success');
     } else {
       statusEl.className = 'result-status fail';
-      statusEl.textContent = '❌ 命令返回非零退出码，请查看输出';
-      if (result.error) appendLine('✗ ' + result.error, 'stderr');
+      statusEl.textContent = '❌ 命令返回非零退出码';
+      showErrorBlock(result.output || result.error || '（无错误输出）');
       toast(`${meta.label} 执行失败，请查看输出`, 'error', 6000);
     }
     loadAll();
@@ -850,9 +855,11 @@ async function logsModal(node, project) {
   };
 }
 
-// showResultModal 回显一次动作的命令原文与合并输出，失败时高亮错误段。
+// showResultModal 回显一次动作的命令原文与合并输出：命令/输出统一浅色表面，不再使用终端式黑框；
+// 输出为空时整块省略，失败时输出块用浅红底高亮。
 function showResultModal(title, result) {
   const okFlag = result.success;
+  const output = result.output || result.error || '';
   const body = document.createElement('div');
   body.innerHTML = `
     <div class="result-status ${okFlag ? 'ok' : 'fail'}">
@@ -860,8 +867,8 @@ function showResultModal(title, result) {
     </div>
     <h4 style="margin:14px 0 6px">执行命令</h4>
     <pre class="log-pre cmd">${escapeHTML(result.command || '-')}</pre>
-    <h4 style="margin:14px 0 6px">输出</h4>
-    <pre class="log-pre">${escapeHTML(result.output || result.error || '（无输出）')}</pre>`;
+    ${output ? `<h4 style="margin:14px 0 6px">输出</h4>
+    <pre class="log-pre light${okFlag ? '' : ' err'}">${escapeHTML(output)}</pre>` : ''}`;
   openModal({ title, body, wide: true });
 }
 
@@ -1004,7 +1011,7 @@ async function newProjectWizard(node) {
   body.innerHTML = `
     <label class="field"><span>编排目录<span class="hint">节点上的绝对路径；面板会列举该目录下的文件与子目录（不递归）</span></span>
       <div class="editor-path-row">
-        <input id="wzDir" class="mono" placeholder="/home/kouleen/docker-compose/myapp" autocomplete="off"/>
+        <input id="wzDir" class="mono" placeholder="/home/docker-compose/myapp" autocomplete="off"/>
         <button class="btn btn-sm btn-primary" id="wzLoad" type="button">加载目录</button>
       </div>
     </label>
@@ -1014,10 +1021,10 @@ async function newProjectWizard(node) {
     </div>
     <div id="wzEntries" class="wz-entries"><div class="empty">填写目录后点击「加载目录」</div></div>
     <label class="field"><span>Compose 文件 *<span class="hint">可点选目录中的 .yml/.yaml，也可直接填写一个待新建的绝对路径</span></span>
-      <input id="wzCompose" class="mono" placeholder="/home/kouleen/docker-compose/myapp/docker-compose.yml" autocomplete="off"/></label>
+      <input id="wzCompose" class="mono" placeholder="/home/docker-compose/myapp/docker-compose.yml" autocomplete="off"/></label>
     <label class="field"><span>.env 文件（可选）<span class="hint">点选目录中的 .env* 或填写待新建路径；留空则编排不加载环境文件</span></span>
       <div class="editor-path-row">
-        <input id="wzEnv" class="mono" placeholder="/home/kouleen/docker-compose/myapp/.env（可留空）" autocomplete="off"/>
+        <input id="wzEnv" class="mono" placeholder="/home/docker-compose/myapp/.env（可留空）" autocomplete="off"/>
         <button class="btn btn-sm" id="wzClearEnv" type="button">清除</button>
       </div>
     </label>
@@ -1192,6 +1199,7 @@ async function newProjectWizard(node) {
       config_files: [composePath],
     };
     modal.close();
-    orchestrateModal(node, draft, envPath);
+    // 第四参 true：新建入口，编排弹窗的 down 按钮置灰（项目尚未部署，无容器可停止）。
+    orchestrateModal(node, draft, envPath, true);
   };
 }

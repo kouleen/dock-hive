@@ -3,7 +3,9 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 	"strings"
@@ -71,6 +73,55 @@ func parseFormBuildArgs(raw string) (map[string]string, error) {
 	return args, nil
 }
 
+// parseFormPaths 解析与 files 部件同序的相对路径清单（JSON 数组）。
+// Go 1.26 起 mime/multipart 的 Part.FileName() 按 RFC 7578 强制 filepath.Base 消毒，
+// 浏览器 FormData 给出的多层相对路径（internal/config/service.go）在服务端只剩基名，
+// 目录结构因此改由普通表单字段 paths 传递——表单值不经过文件名消毒。
+func parseFormPaths(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var paths []string
+	if err := json.Unmarshal([]byte(raw), &paths); err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+// buildFilesFromForm 把 multipart 表单的 files 部件还原为 相对路径→内容 映射。
+// 带 paths 清单时按同序下标配对（数量不一致视为坏请求，避免静默错配）；
+// 缺省 paths 时回退部件 filename，兼容尚未强刷的旧前端（Go 1.26 下只剩基名）。
+// 路径安全性不在此层承诺，统一由 service 层 safeContextPath 拒绝绝对路径与 .. 穿越。
+func buildFilesFromForm(form *multipart.Form) (map[string][]byte, error) {
+	headers := form.File["files"]
+	paths, err := parseFormPaths(firstFormValue(form.Value, "paths"))
+	if err != nil {
+		return nil, errors.New("paths 不是合法 JSON 数组")
+	}
+	if len(paths) > 0 && len(paths) != len(headers) {
+		return nil, fmt.Errorf("文件路径清单(%d 个)与上传文件(%d 个)数量不一致，请刷新页面后重试", len(paths), len(headers))
+	}
+	files := make(map[string][]byte, len(headers))
+	for i, fh := range headers {
+		rel := fh.Filename
+		if len(paths) > 0 {
+			rel = paths[i]
+		}
+		f, err := fh.Open()
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		files[rel] = data
+	}
+	return files, nil
+}
+
 // buildRemoteRequestBody JSON（远端目录模式）构建请求体。
 type buildRemoteRequestBody struct {
 	ContextMode    string            `json:"context_mode"`
@@ -110,20 +161,10 @@ func (h *Handler) buildImage(c *gin.Context) {
 			fail(c, http.StatusBadRequest, "build_args 不是合法 JSON 对象")
 			return
 		}
-		files := make(map[string][]byte, len(form.File["files"]))
-		for _, fh := range form.File["files"] {
-			f, err := fh.Open()
-			if err != nil {
-				failErr(c, http.StatusBadRequest, err)
-				return
-			}
-			data, err := io.ReadAll(f)
-			_ = f.Close()
-			if err != nil {
-				failErr(c, http.StatusBadRequest, err)
-				return
-			}
-			files[fh.Filename] = data
+		files, err := buildFilesFromForm(form)
+		if err != nil {
+			fail(c, http.StatusBadRequest, "解析上传文件失败: "+err.Error())
+			return
 		}
 		opts = service.BuildOptions{
 			ContextMode:      model.BuildContextUpload,
