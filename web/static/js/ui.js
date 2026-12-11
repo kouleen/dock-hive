@@ -18,7 +18,10 @@ export function toast(message, type = 'info', duration = 3200) {
 
 // openModal 返回关闭函数；body 为 DOM 节点或 HTML 字符串。
 // onClose 可选，弹窗以任意方式关闭（✕/遮罩/Esc/主动 close）后触发一次。
-export function openModal({ title, body, footer, wide = false, onClose }) {
+// fullscreen=true 时在头部 ✕ 之前渲染铺满/恢复图标按钮：唯一事实源是 .modal.fullscreen 类，
+// 尺寸完全由 CSS 决定（JS 不写死宽高、不用 setTimeout 猜布局），切换后同步重排，
+// onFullscreen(fs) 回调里读取 scrollHeight 即可拿到确定的新尺寸。
+export function openModal({ title, body, footer, wide = false, fullscreen = false, onFullscreen, onClose }) {
   const mask = document.createElement('div');
   mask.className = 'modal-mask';
   const modal = document.createElement('div');
@@ -32,7 +35,29 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
   const closeBtn = document.createElement('button');
   closeBtn.className = 'btn btn-ghost btn-sm';
   closeBtn.textContent = '✕';
-  head.append(titleEl, closeBtn);
+
+  let fsBtn = null;
+  if (fullscreen) {
+    fsBtn = document.createElement('button');
+    fsBtn.type = 'button';
+    fsBtn.className = 'btn btn-ghost btn-sm modal-icon-btn';
+    const syncFsBtn = () => {
+      const fs = modal.classList.contains('fullscreen');
+      fsBtn.innerHTML = fs ? ICON_FS_COMPRESS : ICON_FS_EXPAND;
+      fsBtn.title = fs ? '恢复原弹窗尺寸' : '铺满屏幕展示日志';
+      fsBtn.setAttribute('aria-label', fs ? '恢复小窗' : '大窗口');
+      fsBtn.setAttribute('aria-pressed', String(fs));
+    };
+    fsBtn.addEventListener('click', () => {
+      modal.classList.toggle('fullscreen');
+      syncFsBtn();
+      onFullscreen?.(modal.classList.contains('fullscreen'));
+    });
+    syncFsBtn();
+    head.append(titleEl, fsBtn, closeBtn);
+  } else {
+    head.append(titleEl, closeBtn);
+  }
 
   const bodyEl = document.createElement('div');
   bodyEl.className = 'modal-body';
@@ -75,6 +100,11 @@ export function openModal({ title, body, footer, wide = false, onClose }) {
   if (scrollbarWidth > 0) document.body.style.paddingRight = `${scrollbarWidth}px`;
   return { close, bodyEl, modal };
 }
+
+// 弹窗头部的铺满/恢复图标：向外四角箭头=进入大窗口，向内四角箭头=恢复原尺寸。
+// 线性描边风格与头部 ✕ 按钮一致，颜色跟随 currentColor。
+const ICON_FS_EXPAND = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>';
+const ICON_FS_COMPRESS = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/></svg>';
 
 // confirmDialog 返回 Promise<boolean>，danger=true 时主按钮标红。
 export function confirmDialog({ title = '确认操作', content = '', danger = false, confirmText = '确认' }) {

@@ -584,6 +584,11 @@ async function logsModal(node, project) {
     title: `项目日志 · ${project.name}`,
     body,
     wide: true,
+    // 铺满/恢复图标位于头部 ✕ 之前，与单容器日志同一 openModal 选项、同一套 .modal.fullscreen 样式。
+    fullscreen: true,
+    onFullscreen: () => {
+      if (autoFollow) logBox.scrollTop = logBox.scrollHeight;
+    },
     onClose: () => es?.close(),
   });
 

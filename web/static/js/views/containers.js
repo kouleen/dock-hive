@@ -356,6 +356,11 @@ async function openLogs(node, id, name) {
     title: `容器日志 · ${name ? `${name} (${shortID})` : shortID}`,
     body,
     wide: true,
+    // 铺满/恢复图标位于头部 ✕ 之前；类切换后若仍处于跟随态，同步重排后立刻重新贴底，避免放大后视图停在中部。
+    fullscreen: true,
+    onFullscreen: () => {
+      if (autoFollow) logBox.scrollTop = logBox.scrollHeight;
+    },
     onClose: () => es?.close(),
   });
 

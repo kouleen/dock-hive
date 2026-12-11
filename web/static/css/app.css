@@ -252,12 +252,44 @@ body.modal-open { overflow: hidden; }
   animation: pop .16s ease;
 }
 .modal.wide { max-width: 860px; }
+/* 大窗口模式：日志弹窗铺满屏幕（与遮罩 40px 上下边距严丝合缝，不产生遮罩滚动条）。
+   高度链路 modal(flex列) → modal-body(flex:1,min-height:0) → 内容根节点 → log-wrap → log-box，
+   任一环缺失 min-height:0 都会让 flex 子项撑破容器而不是把滚动收敛在日志框内。 */
+.modal.fullscreen {
+  max-width: none;
+  width: 100%;
+  height: calc(100vh - 80px);
+  display: flex;
+  flex-direction: column;
+}
+.modal.fullscreen .modal-body {
+  max-height: none;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.modal.fullscreen .modal-body > * {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.modal.fullscreen .log-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.modal.fullscreen .log-box { height: auto; flex: 1; min-height: 0; }
 @keyframes pop { from { transform: translateY(8px); opacity: 0; } to { transform: none; opacity: 1; } }
 .modal-head {
   display: flex; align-items: center;
   padding: 16px 20px; border-bottom: 1px solid var(--border);
 }
 .modal-head .title { font-weight: 600; font-size: 15.5px; flex: 1; }
+/* 头部图标按钮（铺满/恢复）：与 ✕ 同为无边框 ghost 风格，固定方形点击热区，SVG 居中不被 gap 偏移。 */
+.modal-head .modal-icon-btn {
+  width: 30px; height: 30px; padding: 0; flex: none;
+  margin-right: 6px; gap: 0;
+}
+.modal-head .modal-icon-btn svg { display: block; }
 .modal-body { padding: 20px; max-height: 70vh; overflow-y: auto; overscroll-behavior: contain; }
 .modal-foot { padding: 14px 20px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 10px; }
 .mode-tabs { display: flex; gap: 6px; background: var(--gray-weak); padding: 4px; border-radius: var(--radius-sm); margin-bottom: 16px; }
@@ -444,6 +476,8 @@ pre.code-block {
   }
   table.data td.actions-cell { justify-content: flex-start; }
   .modal-mask { padding: 16px 10px; }
+  /* 大窗口在窄屏贴合 16px 上下边距，高度随视口收敛，避免弹窗外层再出现滚动。 */
+  .modal.fullscreen { height: calc(100vh - 32px); }
   /* 创建表单：短字段与动态行在窄屏压成两列网格，避免输入框过窄。 */
   .form-grid { grid-template-columns: 1fr; }
   .dyn-row, .dyn-row.bind-row { grid-template-columns: 1fr 1fr; }
