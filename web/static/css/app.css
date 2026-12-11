@@ -541,8 +541,12 @@ body.auth-screen .content { padding: 0; }
   flex: 1; border: 0; background: transparent;
   padding: 8px 0; border-radius: 6px;
   font-size: 13.5px; color: var(--text-2); cursor: pointer;
+  white-space: nowrap;
   transition: background .15s, color .15s, box-shadow .15s;
 }
+/* 面板内页签：不抢面板剩余宽度，按文字自适应，避免「角色与权限」被压成两行。 */
+.auth-tabs.panel-tabs { flex: none; width: auto; max-width: none; margin-bottom: 0; }
+.auth-tabs.panel-tabs .auth-tab { flex: none; padding: 8px 20px; }
 .auth-tab.active {
   background: var(--card); color: var(--primary);
   font-weight: 600; box-shadow: var(--shadow);

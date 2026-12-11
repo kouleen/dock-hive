@@ -13,7 +13,7 @@ export const usersView = {
     el.innerHTML = `
       <div class="panel">
         <div class="panel-head">
-          <div class="auth-tabs" style="margin:0;max-width:280px">
+          <div class="auth-tabs panel-tabs">
             <button type="button" class="auth-tab active" data-tab="users">用户管理</button>
             <button type="button" class="auth-tab" data-tab="roles">角色与权限</button>
           </div>

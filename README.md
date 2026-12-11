@@ -41,7 +41,7 @@
 | `internal/mailtmpl` | 外发邮件 HTML 模板（验证码、告警）：table 布局 + 内联样式兼容主流邮件客户端，`html/template` 自动转义，零外部图片/样式依赖。 |
 | `internal/service` | 业务编排层：认证（`auth.go`）、节点作用域（`scope.go`）、节点/容器/镜像/网络/卷/用户管理、Compose 项目聚合与编排（`compose.go`）、SSH 文件读写与 YAML 编辑写回（`compose_file.go`）、告警规则 CRUD 与事件查询、审计落库。 |
 | `internal/api` | Gin 路由、鉴权中间件、各资源 handler、SSE 流处理器与统一响应封装。 |
-| `web` | `embed.go` 用 `//go:embed all:static` 把前端打进二进制；`static/` 下为 html/css/js。 |
+| `web` | `embed.go` 用 `//go:embed all:static` 把前端打进二进制；`static/` 下为 html/css/js 与站点图标（`favicon.svg` 矢量版 + `favicon.ico` 含 16/32/48 三尺寸 PNG 条目，品牌图形为蓝色圆角底上的白色集装箱船）。 |
 
 数据库表（`AutoMigrate` 自动创建）：`nodes`、`audit_logs`、`roles`、`users`、`role_nodes`、`user_nodes`、`alert_rules`、`alert_events`、`metric_points`、`build_records`。
 
