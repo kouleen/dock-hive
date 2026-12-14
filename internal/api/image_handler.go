@@ -165,6 +165,25 @@ func (h *Handler) removeImage(c *gin.Context) {
 	ok(c, resp)
 }
 
+// removeImageTag 删除镜像的单个标签（仅解绑本地引用名）；最后一个标签会连同镜像一起删除。
+func (h *Handler) removeImageTag(c *gin.Context) {
+	n, loaded := h.loadNode(c)
+	if !loaded {
+		return
+	}
+	reference := c.Query("reference")
+	if reference == "" {
+		fail(c, http.StatusBadRequest, "标签引用不能为空")
+		return
+	}
+	result, err := h.svc.RemoveImageTag(c.Request.Context(), n, reference)
+	if err != nil {
+		failErr(c, http.StatusBadGateway, err)
+		return
+	}
+	ok(c, result)
+}
+
 // tagImage 给节点上已有镜像追加本地引用名（docker tag 语义），挂 image:manage。
 // 请求体 {image_id, target}：image_id 为列表行的镜像 ID，target 为目标 name:tag。
 func (h *Handler) tagImage(c *gin.Context) {

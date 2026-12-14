@@ -190,11 +190,20 @@ label.field > .hint { font-weight: 400; color: var(--muted); font-size: 12px; ma
 .badge.paused { background: var(--amber-weak); color: var(--amber); }
 .badge.restarting, .badge.removing { background: var(--amber-weak); color: var(--amber); }
 .tag {
-  display: inline-block; padding: 1px 8px; border-radius: 6px;
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 1px 8px; border-radius: 6px;
   background: var(--gray-weak); color: var(--text-2);
   font-size: 12px; margin: 1px 2px;
 }
 .tag.dangling { background: var(--amber-weak); color: var(--amber); }
+/* 标签内的删除角标：默认低调，悬停转为危险色，避免标签本身被误认为按钮 */
+.tag-x {
+  border: 0; background: transparent; color: var(--muted);
+  width: 15px; height: 15px; padding: 0; border-radius: 4px;
+  font-size: 13px; line-height: 1; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.tag-x:hover { background: var(--red-weak); color: var(--red); }
 
 /* ========== 资源条 ========== */
 .meter { height: 6px; border-radius: 999px; background: var(--gray-weak); overflow: hidden; }

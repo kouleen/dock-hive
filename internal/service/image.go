@@ -11,6 +11,7 @@ import (
 	"github.com/distribution/reference"
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/api/types/image"
+	"github.com/docker/docker/errdefs"
 
 	"github.com/kouleen/dock-hive/internal/dockclient"
 	"github.com/kouleen/dock-hive/internal/model"
@@ -221,6 +222,67 @@ func (s *Service) RemoveImage(ctx context.Context, n *model.Node, imageID string
 	s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, imageID, "image.remove",
 		fmt.Sprintf("force=%v", force), err)
 	return resp, err
+}
+
+// ImageUntagResult 一次「删除标签」的结果：默认只解绑本地引用名，
+// 当被删标签是镜像的最后一个引用时 Docker 会连同镜像层一起删除。
+type ImageUntagResult struct {
+	Reference    string `json:"reference"`
+	ImageDeleted bool   `json:"image_deleted"`
+}
+
+// normalizeUntagReference 校验待删除标签：必须是明确的 name:tag 本地引用，
+// 拒绝空值、悬空占位与 digest 锚定（repo@sha256:... 删除的是整个镜像，不属于「删标签」语义）。
+func normalizeUntagReference(ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == noneImageTag {
+		return "", errors.New("悬空镜像（<none>）没有可删除的标签")
+	}
+	if err := validateImageReference(ref); err != nil {
+		return "", err
+	}
+	if strings.Contains(ref, "@") {
+		return "", errors.New("digest 锚定引用不能按标签删除，请使用 name:tag 形式")
+	}
+	named, err := reference.ParseNormalizedNamed(ref)
+	if err != nil {
+		return "", fmt.Errorf("标签引用不合法: %w", err)
+	}
+	if _, ok := named.(reference.Tagged); !ok {
+		return "", errors.New("请提供完整的 name:tag 标签")
+	}
+	return named.String(), nil
+}
+
+// RemoveImageTag 删除镜像的单个标签（docker rmi repo:tag 语义）：
+// 只解绑本地引用名，镜像层与其它标签不受影响；若该标签是最后一个引用，
+// Docker 会连同镜像一起删除。仍被容器引用的最后一个标签会被 Docker 拒绝，这里翻译为中文提示。
+func (s *Service) RemoveImageTag(ctx context.Context, n *model.Node, ref string) (*ImageUntagResult, error) {
+	normalized, err := normalizeUntagReference(ref)
+	if err != nil {
+		return nil, err
+	}
+	cli, err := s.manager.Get(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := cli.ImageRemove(ctx, normalized, image.RemoveOptions{PruneChildren: true})
+	if err != nil {
+		if errdefs.IsConflict(err) {
+			err = errors.New("该标签是镜像的最后一个引用且仍被容器使用，请先删除相关容器")
+		}
+		s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.untag", "", err)
+		return nil, err
+	}
+	result := &ImageUntagResult{Reference: ref}
+	for _, item := range resp {
+		if item.Deleted != "" {
+			result.ImageDeleted = true
+		}
+	}
+	s.recordAudit(ctx, n.ID, n.Name, model.ResourceImage, ref, "image.untag",
+		fmt.Sprintf("image_deleted=%v", result.ImageDeleted), nil)
+	return result, nil
 }
 
 // PruneDanglingImages 清理无 tag 的悬空镜像（<none>）。

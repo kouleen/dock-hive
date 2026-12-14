@@ -149,3 +149,52 @@ func TestTagImageGuardBeforeManager(t *testing.T) {
 		t.Fatal("空目标引用应被校验拒绝")
 	}
 }
+
+// TestNormalizeUntagReference 锁定「删除标签」的引用校验与归一：
+// 必须有明确的 name:tag，悬空占位与 digest 锚定一律拒绝，短名归一为全名。
+func TestNormalizeUntagReference(t *testing.T) {
+	for _, ref := range []string{"", "   ", "<none>:<none>", "nginx@sha256:deadbeef", "nginx"} {
+		if got, err := normalizeUntagReference(ref); err == nil {
+			t.Fatalf("引用 %q 应被拒绝，却归一为 %q", ref, got)
+		}
+	}
+
+	cases := map[string]string{
+		"nginx:1.27":                          "docker.io/library/nginx:1.27",
+		"  nginx:1.27  ":                      "docker.io/library/nginx:1.27",
+		"ghcr.io/kouleen/frpc:0.69.0":         "ghcr.io/kouleen/frpc:0.69.0",
+		"registry.kouleen.cn/kouleen/frpc:v1": "registry.kouleen.cn/kouleen/frpc:v1",
+	}
+	for in, want := range cases {
+		got, err := normalizeUntagReference(in)
+		if err != nil {
+			t.Fatalf("引用 %q 应放行，实际报错: %v", in, err)
+		}
+		if got != want {
+			t.Errorf("normalizeUntagReference(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestRemoveImageTagGuardBeforeManager 删标签的入参校验必须先于 docker manager 调用：
+// 本机无 Docker（nil manager），非法引用仍要确定性返回校验错误，不能 panic。
+func TestRemoveImageTagGuardBeforeManager(t *testing.T) {
+	_, svc := newBuildTestService(t)
+	node := &model.Node{Name: "untag-guard-node", Mode: model.NodeModeLocal}
+
+	if _, err := svc.RemoveImageTag(t.Context(), node, " "); err == nil ||
+		!strings.Contains(err.Error(), "镜像名") {
+		t.Fatalf("空引用应返回校验错误，实际 %v", err)
+	}
+	if _, err := svc.RemoveImageTag(t.Context(), node, "<none>:<none>"); err == nil {
+		t.Fatal("悬空占位不应按标签删除")
+	}
+	if _, err := svc.RemoveImageTag(t.Context(), node, "nginx@sha256:deadbeef"); err == nil ||
+		!strings.Contains(err.Error(), "digest") {
+		t.Fatalf("digest 引用应被拒绝，实际 %v", err)
+	}
+	if _, err := svc.RemoveImageTag(t.Context(), node, "nginx"); err == nil ||
+		!strings.Contains(err.Error(), "name:tag") {
+		t.Fatalf("无 tag 引用应提示 name:tag，实际 %v", err)
+	}
+}

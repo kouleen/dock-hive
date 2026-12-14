@@ -43,6 +43,7 @@ async function load() {
   const node = currentNode();
   const box = document.getElementById('imageTable');
   if (!node || !box) return;
+  const canManage = hasPermission('image:manage');
   try {
     const images = await api.get(`/nodes/${node.id}/images`);
     if (!images.length) {
@@ -56,8 +57,13 @@ async function load() {
           ${images.map((img) => `
             <tr>
               <td data-label="标签">
-                ${img.repo_tags.map((t) =>
-                  `<span class="tag ${img.dangling ? 'dangling' : ''}">${escapeHTML(t)}</span>`).join('')}
+                ${img.repo_tags.map((t) => {
+                  const removable = canManage && t && t !== '<none>:<none>';
+                  return `<span class="tag ${img.dangling ? 'dangling' : ''}">${escapeHTML(t)}${removable
+                    ? `<button type="button" class="tag-x" title="删除该标签" aria-label="删除标签 ${escapeHTML(t)}"
+                        data-untag="${encodeURIComponent(t)}" data-img="${encodeURIComponent(img.id)}">×</button>`
+                    : ''}</span>`;
+                }).join('')}
               </td>
               <td data-label="镜像 ID" class="mono">${escapeHTML(img.short_id)}</td>
               <td data-label="大小">${formatBytes(img.size)}</td>
@@ -85,6 +91,13 @@ async function load() {
         if (btn.dataset.act === 'update') return updateImage(node, target);
         if (btn.dataset.act === 'push') return openPush(node, target);
         removeImage(btn.dataset.id, target);
+      };
+    });
+    // 标签上的 × 复用同一行数据：按引用名解绑，不经过镜像 ID。
+    box.querySelectorAll('button[data-untag]').forEach((btn) => {
+      btn.onclick = () => {
+        const target = images.find((x) => encodeURIComponent(x.id) === btn.dataset.img);
+        untagImage(node, target, decodeURIComponent(btn.dataset.untag));
       };
     });
   } catch (err) {
@@ -174,6 +187,32 @@ async function removeImage(encodedID, img) {
   try {
     await api.del(`/nodes/${node.id}/images?imageId=${encodedID}&force=${img && img.containers > 0}`);
     toast('镜像已删除', 'success');
+    load();
+  } catch (err) {
+    toast(err.message, 'error', 5000);
+  }
+}
+
+// untagImage 删除单个标签（docker rmi repo:tag 语义）：只解绑本地引用名，
+// 镜像层与其它标签不受影响；若是最后一个标签，Docker 会连同镜像一起删除。
+async function untagImage(node, img, reference) {
+  const tags = (img && img.repo_tags ? img.repo_tags : []).filter((t) => t && t !== '<none>:<none>');
+  const isLast = tags.length <= 1;
+  const running = img && img.containers > 0;
+  const ok = await confirmDialog({
+    title: '删除镜像标签',
+    content: isLast
+      ? `标签 ${reference} 是该镜像的最后一个引用，删除后会连同镜像一起移除${running ? `；当前仍有 ${img.containers} 个容器引用它，可能被拒绝` : ''}。`
+      : `确认删除标签 ${reference}？只移除本地引用名，镜像层与其它 ${tags.length - 1} 个标签不受影响。`,
+    danger: true,
+    confirmText: '删除标签',
+  });
+  if (!ok) return;
+  try {
+    const result = await api.del(`/nodes/${node.id}/images/tag?reference=${encodeURIComponent(reference)}`);
+    toast(result && result.image_deleted
+      ? `已删除最后一个标签，镜像已一并移除`
+      : `已删除标签：${reference}`, 'success', 4500);
     load();
   } catch (err) {
     toast(err.message, 'error', 5000);

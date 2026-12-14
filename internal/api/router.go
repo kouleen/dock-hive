@@ -132,6 +132,7 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		secured.POST("/nodes/:id/images/pull", h.requirePermission(auth.PermImageManage), h.pullImage)
 		secured.POST("/nodes/:id/images/update", h.requirePermission(auth.PermImageManage), h.updateImage)
 		secured.POST("/nodes/:id/images/tag", h.requirePermission(auth.PermImageManage), h.tagImage)
+		secured.DELETE("/nodes/:id/images/tag", h.requirePermission(auth.PermImageManage), h.removeImageTag)
 		secured.DELETE("/nodes/:id/images", h.requirePermission(auth.PermImageManage), h.removeImage)
 		secured.POST("/nodes/:id/images/prune", h.requirePermission(auth.PermImageManage), h.pruneImages)
 
