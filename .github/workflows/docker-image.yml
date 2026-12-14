@@ -49,6 +49,6 @@ jobs:
           tags: |
             ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}:latest
             ${{ secrets.DOCKERHUB_USERNAME }}/${{ github.event.repository.name }}:latest
-            ${{ secrets.REGISTRY_DOMAIN }}/${{ github.event.repository.name }}:latest
+            ${{ secrets.REGISTRY_DOMAIN }}/${{ secrets.REGISTRY_USER }}/${{ github.event.repository.name }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
