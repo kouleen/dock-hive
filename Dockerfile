@@ -12,7 +12,7 @@ COPY . .
 RUN CGO_ENABLED=0 go build -o dock-hive ./main.go
 
 # 第二阶段：创建轻量级运行时镜像
-FROM kouleen/alpine:latest
+FROM alpine:latest
 LABEL authors="kouleen.china@gmail.com"
 RUN apk add --no-cache tzdata && rm -rf /var/cache/apk/*
 
