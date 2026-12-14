@@ -771,10 +771,58 @@ body.auth-screen .content { padding: 0; }
   font-size: 13px; color: var(--text-2); cursor: pointer;
 }
 
+/* 节点预检诊断：结论条 + 两列信息网格 + 分节（安装命令 / daemon 配置）。 */
+.diag-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 16px; }
+.diag-head .btn { flex: none; }
+.diag-verdict {
+  flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px;
+  padding: 10px 14px; border-radius: var(--radius-sm); font-size: 13px; line-height: 1.6;
+  background: var(--gray-weak); color: var(--text-2);
+}
+.diag-verdict b { font-size: 13.5px; }
+.diag-verdict.ok { background: var(--green-weak); color: var(--green); }
+.diag-verdict.warn { background: var(--amber-weak); color: var(--amber); }
+.diag-verdict.bad { background: var(--red-weak); color: var(--red); }
+.diag-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 18px; font-size: 13px;
+}
+.diag-item { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.diag-label { flex: none; color: var(--muted); }
+.diag-value { min-width: 0; word-break: break-all; }
+.diag-value.ok { color: var(--green); }
+.diag-value.warn { color: var(--amber); }
+.diag-value.bad { color: var(--red); }
+.diag-issues {
+  margin: 14px 0 0; padding: 10px 14px 10px 30px;
+  border-radius: var(--radius-sm); background: var(--amber-weak); color: var(--amber);
+  font-size: 12.5px; line-height: 1.7;
+}
+.diag-section {
+  margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border);
+}
+.diag-section-title { font-weight: 600; font-size: 13.5px; margin-bottom: 12px; }
+.diag-note {
+  margin-bottom: 12px; padding: 8px 12px; border-radius: var(--radius-sm);
+  font-size: 12.5px; line-height: 1.6; background: var(--gray-weak); color: var(--text-2);
+}
+.diag-note.bad { background: var(--red-weak); color: var(--red); }
+.diag-inline { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.diag-inline input { flex: 1; min-width: 180px; }
+.diag-details { margin: 4px 0 12px; font-size: 13px; }
+.diag-details summary { cursor: pointer; color: var(--text-2); }
+.diag-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.form-grid-3 {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 14px;
+}
+
 @media (max-width: 860px) {
   .tab-bar { overflow-x: auto; }
   .tab-item { padding: 9px 12px; white-space: nowrap; }
   .form-grid-2 { grid-template-columns: 1fr; }
+  .form-grid-3 { grid-template-columns: 1fr; }
+  .diag-grid { grid-template-columns: 1fr; }
+  .diag-head { flex-direction: column; align-items: stretch; }
   .filter-bar { width: 100%; }
   .filter-bar .input-sm { flex: 1; }
 }

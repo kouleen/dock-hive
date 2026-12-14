@@ -81,6 +81,27 @@ func (m *Manager) RunCommandContext(ctx context.Context, n *model.Node, cmd stri
 	if err != nil {
 		return "", err
 	}
+	return RunCommandOn(ctx, sshClient, cmd)
+}
+
+// DialSSH 用节点配置建立一次性 SSH 连接且不写入客户端缓存，供节点预检、daemon 配置等
+// 临时流程使用（这些流程可能针对尚未落库的表单配置）；调用方负责 Close。
+func (m *Manager) DialSSH(ctx context.Context, n *model.Node) (*ssh.Client, error) {
+	if n.Mode != model.NodeModeSSH {
+		return nil, fmt.Errorf("仅 SSH 接入的节点支持主机命令，当前模式: %s", n.Mode)
+	}
+	b, err := build(ctx, n, m.cfg.NodeDialTimeout)
+	if err != nil {
+		return nil, err
+	}
+	// 该流程只需要 SSH 通道，Docker 客户端立即释放避免泄漏连接池。
+	_ = b.cli.Close()
+	return b.ssh, nil
+}
+
+// RunCommandOn 在给定 SSH 连接上执行一条命令并返回标准输出：
+// 与 RunCommandContext 共用会话/cancel 看门狗逻辑，但不经过节点缓存。
+func RunCommandOn(ctx context.Context, sshClient *ssh.Client, cmd string) (string, error) {
 	session, err := sshClient.NewSession()
 	if err != nil {
 		return "", fmt.Errorf("创建 SSH 会话失败: %w", err)

@@ -1,15 +1,19 @@
 // 节点管理视图：分组卡片、接入表单（本机/TLS/SSH）、连通测试、主机详情与资源指标。
-import { api } from '../api.js';
+import { api, getToken, handleUnauthorized } from '../api.js';
 import {
   openModal, confirmDialog, toast, escapeHTML, formatBytes,
   formatTime, meterLevel,
 } from '../ui.js';
 import { state, refreshNodes, onNodeStatus, onNodeStats } from '../store.js';
-import { hasPermission } from '../auth.js';
+import { hasPermission, currentUser } from '../auth.js';
 
 let unsubStatus = null;
 let unsubStats = null;
 let ownerMap = new Map();
+
+function isAdmin() {
+  return currentUser()?.role_code === 'admin';
+}
 
 export const nodesView = {
   async render(el) {
@@ -108,6 +112,7 @@ function cardHTML(n) {
     <div class="node-actions">
       <button class="btn btn-sm" data-action="detail" data-id="${n.id}">主机详情</button>
       <button class="btn btn-sm" data-action="test" data-id="${n.id}">连通测试</button>
+      ${canManage && n.mode === 'ssh' ? `<button class="btn btn-sm" data-action="maintain" data-id="${n.id}">诊断与配置</button>` : ''}
       ${canAdmin ? `<button class="btn btn-sm" data-action="transfer" data-id="${n.id}">转移归属</button>` : ''}
       ${canManage ? `
       <button class="btn btn-sm" data-action="edit" data-id="${n.id}">编辑</button>
@@ -202,6 +207,11 @@ async function handleAction(action, id) {
     return;
   }
   if (action === 'detail') return showDetail(id);
+  if (action === 'maintain') return openDiagnostics({
+    title: `节点诊断与配置 · ${n.name}`,
+    node: n,
+    load: () => api.get(`/nodes/${id}/preflight`),
+  });
   if (action === 'transfer') return transferOwner(n);
 }
 
@@ -282,6 +292,288 @@ async function showDetail(id) {
   } catch (err) {
     modal.bodyEl.innerHTML = `<div class="empty">加载失败: ${escapeHTML(err.message)}</div>`;
   }
+}
+
+// ========== 节点预检诊断 + Docker daemon 配置 ==========
+
+// 预检结论 → 展示色调与文案，与后端 service/node_preflight.go 的 verdict 枚举逐项对齐。
+const DIAG_TONE = {
+  ready: ['ok', '✓ 就绪'],
+  network: ['bad', '✗ 网络不通'],
+  auth: ['bad', '✗ SSH 认证失败'],
+  host_key: ['bad', '✗ 主机密钥未信任'],
+  ssh_failed: ['bad', '✗ SSH 连接失败'],
+  probe_failed: ['warn', '! 采集失败'],
+  docker_missing: ['warn', '! 未安装 Docker'],
+  docker_stopped: ['warn', '! Docker 未运行'],
+  socket_missing: ['warn', '! Docker socket 缺失'],
+  permission: ['warn', '! socket 权限不足'],
+};
+
+function diagItem(label, valueHTML, tone) {
+  return `<div class="diag-item">
+    <span class="diag-label">${escapeHTML(label)}</span>
+    <span class="diag-value${tone ? ' ' + tone : ''}">${valueHTML}</span>
+  </div>`;
+}
+
+// openDiagnostics 诊断弹窗：load() 返回预检报告；node 为已保存节点时额外加载 daemon 配置
+// （仅管理员可改），新增表单里的未保存配置只做诊断与安装指引。
+function openDiagnostics({ title, node, load }) {
+  const body = document.createElement('div');
+  body.innerHTML = `
+    <div class="diag-head">
+      <div class="diag-verdict" id="diagVerdict">⏳ 正在检测…</div>
+      <button class="btn btn-sm" id="diagRefresh">重新检测</button>
+    </div>
+    <div id="diagDetail"></div>
+    <div id="daemonBox"></div>`;
+  openModal({ title, body, wide: true });
+  const verdictEl = body.querySelector('#diagVerdict');
+  const detailEl = body.querySelector('#diagDetail');
+  const daemonBox = body.querySelector('#daemonBox');
+
+  async function refresh() {
+    verdictEl.className = 'diag-verdict';
+    verdictEl.textContent = '⏳ 正在检测…';
+    detailEl.innerHTML = '<div class="loading">检测中…</div>';
+    daemonBox.innerHTML = '';
+    try {
+      const rep = await load();
+      renderReport(rep);
+      if (node && rep.ssh_reachable && rep.docker_installed && isAdmin()) {
+        await loadDaemonConfig(node);
+      }
+    } catch (err) {
+      verdictEl.className = 'diag-verdict bad';
+      verdictEl.textContent = '检测失败';
+      detailEl.innerHTML = `<div class="empty">${escapeHTML(err.message)}</div>`;
+    }
+  }
+
+  function renderReport(rep) {
+    const [tone, label] = DIAG_TONE[rep.verdict] || ['warn', rep.verdict || '未知'];
+    verdictEl.className = `diag-verdict ${tone}`;
+    verdictEl.innerHTML = `<b>${escapeHTML(label)}</b><span>${escapeHTML(rep.summary || '')}</span>`;
+
+    const sudoText = rep.is_root ? 'root'
+      : !rep.sudo_available ? '无 sudo'
+        : rep.sudo_nopass ? '免密 sudo 可用' : 'sudo 需密码';
+    const osText = rep.os_name || [rep.os_id, rep.os_version].filter(Boolean).join(' ') || '-';
+    const dockerText = rep.docker_installed
+      ? (rep.docker_version || rep.docker_path || '已安装')
+      : '未安装 docker / dockerd';
+    const socketText = `${rep.socket_path}：${rep.socket_exists ? '存在' : '不存在'}${rep.socket_accessible ? '，可读写' : '，当前用户不可读写'}`;
+
+    const rows = [
+      diagItem('接入地址', `${escapeHTML(rep.address || '-')}（TCP ${rep.tcp_reachable ? '可达' : '不可达'}）`, rep.tcp_reachable ? 'ok' : 'bad'),
+      diagItem('SSH 登录', escapeHTML(rep.login_user || '-'), rep.ssh_reachable ? 'ok' : 'bad'),
+      diagItem('操作系统', escapeHTML(osText), ''),
+      diagItem('内核 / 架构', escapeHTML(`${rep.kernel_version || '-'} / ${rep.arch || '-'}`), ''),
+      diagItem('登录身份', escapeHTML(sudoText), rep.is_root || rep.sudo_nopass ? 'ok' : 'warn'),
+      diagItem('systemd', rep.systemd ? '可用' : '不可用', rep.systemd ? 'ok' : 'bad'),
+      diagItem('Docker', escapeHTML(dockerText), rep.docker_installed ? 'ok' : 'bad'),
+      diagItem('Docker 服务', escapeHTML(rep.service_active ? '运行中' : (rep.service_state || '未运行')), rep.service_active ? 'ok' : 'bad'),
+      diagItem('Docker socket', escapeHTML(socketText), rep.socket_exists && (rep.socket_accessible || rep.is_root) ? 'ok' : 'bad'),
+      diagItem('daemon.json', escapeHTML(rep.daemon_json_exists ? '已存在' : '未创建'), ''),
+      diagItem('代理 drop-in', escapeHTML(rep.proxy_dropin_exists ? '已存在' : '未配置'), ''),
+      diagItem('冲突运行时', escapeHTML([rep.snap_docker ? 'snap docker' : '', rep.podman_docker ? 'podman-docker' : ''].filter(Boolean).join('、') || '无'), rep.snap_docker || rep.podman_docker ? 'warn' : 'ok'),
+      diagItem('SELinux / firewalld', escapeHTML(`${rep.selinux || '未启用'} / ${rep.firewalld_active ? '运行中' : '未运行'}`), ''),
+    ].join('');
+
+    const issues = (rep.issues || []).length
+      ? `<ul class="diag-issues">${rep.issues.map((i) => `<li>${escapeHTML(i)}</li>`).join('')}</ul>`
+      : '';
+    const install = rep.verdict === 'docker_missing' && rep.install ? `
+      <div class="diag-section">
+        <div class="diag-section-title">安装 Docker <span class="muted">· ${escapeHTML(rep.install.distro)}</span></div>
+        <div class="diag-inline">
+          <input id="diagProxyInput" placeholder="可选：安装代理，如 http://127.0.0.1:7890" autocomplete="off"/>
+          <button class="btn btn-sm" id="diagGenCmd" type="button">生成命令</button>
+          <button class="btn btn-sm" id="diagCopyCmd" type="button">复制</button>
+        </div>
+        <pre class="log-pre light" id="diagInstallCmd"></pre>
+        <div class="hint">${escapeHTML(rep.install.note || '')}</div>
+      </div>` : '';
+
+    detailEl.innerHTML = `<div class="diag-grid">${rows}</div>${issues}${install}`;
+
+    const genBtn = detailEl.querySelector('#diagGenCmd');
+    if (genBtn) {
+      const proxyInput = detailEl.querySelector('#diagProxyInput');
+      const cmdBox = detailEl.querySelector('#diagInstallCmd');
+      const script = () => {
+        const lines = [];
+        const proxy = proxyInput.value.trim();
+        if (proxy) {
+          lines.push(`export http_proxy=${proxy}`, `export https_proxy=${proxy}`);
+        }
+        lines.push(...(rep.install.steps || []));
+        return lines.join('\n');
+      };
+      cmdBox.textContent = script();
+      genBtn.onclick = () => { cmdBox.textContent = script(); };
+      detailEl.querySelector('#diagCopyCmd').onclick = async () => {
+        try {
+          await copyText(cmdBox.textContent);
+          toast('安装命令已复制', 'success');
+        } catch {
+          toast('复制失败，请手动选中复制', 'error');
+        }
+      };
+    }
+  }
+
+  async function loadDaemonConfig(target) {
+    daemonBox.innerHTML = '<div class="diag-section"><div class="loading">读取 daemon 配置…</div></div>';
+    let cfg;
+    try {
+      cfg = await api.get(`/nodes/${target.id}/daemon-config`);
+    } catch (err) {
+      daemonBox.innerHTML = `<div class="diag-section"><div class="muted">读取 daemon 配置失败：${escapeHTML(err.message)}</div></div>`;
+      return;
+    }
+    const preserved = (cfg.preserved_keys || []).length
+      ? `其余键原样保留：${escapeHTML(cfg.preserved_keys.join('、'))}` : '当前 daemon.json 没有其他键';
+    daemonBox.innerHTML = `
+      <div class="diag-section">
+        <div class="diag-section-title">Docker daemon 配置
+          <span class="muted">· ${escapeHTML(cfg.daemon_json_path)}</span></div>
+        ${cfg.can_manage ? '' : `<div class="diag-note bad">${escapeHTML(cfg.manage_block_reason || '当前环境不支持面板写入配置')}</div>`}
+        ${cfg.parse_error ? `<div class="diag-note bad">${escapeHTML(cfg.parse_error)}</div>` : ''}
+        <label class="field"><span>镜像加速 registry-mirrors<span class="hint">每行一个，留空表示删除该项</span></span>
+          <textarea id="dmMirrors" rows="3" placeholder="https://docker.m.daocloud.io">${escapeHTML((cfg.registry_mirrors || []).join('\n'))}</textarea></label>
+        <div class="form-grid-3">
+          <label class="field"><span>HTTP 代理</span>
+            <input id="dmHTTP" placeholder="http://127.0.0.1:7890" value="${escapeHTML(cfg.http_proxy || '')}"/></label>
+          <label class="field"><span>HTTPS 代理</span>
+            <input id="dmHTTPS" placeholder="http://127.0.0.1:7890" value="${escapeHTML(cfg.https_proxy || '')}"/></label>
+          <label class="field"><span>NO_PROXY</span>
+            <input id="dmNoProxy" placeholder="localhost,127.0.0.1,*.local" value="${escapeHTML(cfg.no_proxy || '')}"/></label>
+        </div>
+        <div class="hint" style="margin:-4px 0 12px">
+          代理写入 ${escapeHTML(cfg.proxy_dropin_path)}（systemd drop-in）；${preserved}
+        </div>
+        <details class="diag-details">
+          <summary>查看当前 daemon.json${cfg.daemon_json_exists ? '' : '（文件不存在，将新建）'}</summary>
+          <pre class="log-pre light">${escapeHTML(cfg.daemon_json_raw || '（文件不存在）')}</pre>
+          ${cfg.proxy_dropin_raw ? `<pre class="log-pre light">${escapeHTML(cfg.proxy_dropin_raw)}</pre>` : ''}
+        </details>
+        <label class="checkbox-row" style="margin:12px 0">
+          <input type="checkbox" id="dmRestart" ${cfg.docker_active ? '' : 'disabled'}/>
+          <span>应用后重启 Docker（当前运行 ${cfg.running_containers} 个容器，会短暂中断）</span></label>
+        <div class="diag-actions">
+          <button class="btn btn-primary btn-sm" id="dmApply" ${cfg.can_manage && !cfg.parse_error ? '' : 'disabled'}>应用配置</button>
+          <span class="muted">Docker ${escapeHTML(cfg.docker_version || '版本未知')}${cfg.docker_active ? ' · 运行中' : ' · 未运行'}</span>
+        </div>
+        <pre class="log-pre light" id="dmOut" hidden></pre>
+      </div>`;
+
+    const applyBtn = daemonBox.querySelector('#dmApply');
+    const out = daemonBox.querySelector('#dmOut');
+    applyBtn.onclick = async () => {
+      const payload = {
+        registry_mirrors: splitLines(daemonBox.querySelector('#dmMirrors').value),
+        http_proxy: daemonBox.querySelector('#dmHTTP').value.trim(),
+        https_proxy: daemonBox.querySelector('#dmHTTPS').value.trim(),
+        no_proxy: daemonBox.querySelector('#dmNoProxy').value.trim(),
+        restart: daemonBox.querySelector('#dmRestart').checked,
+      };
+      if (payload.restart) {
+        const okRestart = await confirmDialog({
+          title: '重启 Docker',
+          content: `应用配置后会重启 Docker，该节点 ${cfg.running_containers} 个运行中容器将短暂中断；若启动失败，面板会自动回滚到修改前配置。`,
+          danger: true, confirmText: '应用并重启',
+        });
+        if (!okRestart) return;
+      }
+      out.hidden = false;
+      out.textContent = '';
+      applyBtn.disabled = true;
+      try {
+        const result = await streamDaemonApply(target.id, payload, (line) => {
+          out.textContent += line + '\n';
+          out.scrollTop = out.scrollHeight;
+        });
+        out.textContent += `${result.message || '配置已应用'}\n`;
+        toast(result.restarted ? '配置已应用，Docker 已重启' : '配置已写入', 'success');
+        refreshNodes().then(paint);
+      } catch (err) {
+        out.textContent += `❌ ${err.message}\n`;
+        toast(err.message, 'error', 7000);
+      } finally {
+        applyBtn.disabled = false;
+      }
+    };
+  }
+
+  body.querySelector('#diagRefresh').onclick = refresh;
+  refresh();
+}
+
+// streamDaemonApply 读取配置应用的 SSE 流（EventSource 不支持 POST，走裸 fetch），
+// progress 逐行回显，done/error 决定最终结论。
+async function streamDaemonApply(nodeID, payload, onLine) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const resp = await fetch(`/api/nodes/${nodeID}/daemon-config`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (resp.status === 401) {
+    handleUnauthorized();
+    throw new Error('登录已失效，请重新登录');
+  }
+  if (!resp.ok || !resp.body) {
+    let msg = `HTTP ${resp.status}`;
+    try { msg = (await resp.json()).message || msg; } catch { /* 非 JSON 响应 */ }
+    throw new Error(msg);
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split('\n\n');
+    buffer = frames.pop() || '';
+    for (const frame of frames) {
+      const event = /event: (\w+)/.exec(frame)?.[1];
+      const data = /data: (.*)/.exec(frame)?.[1];
+      if (!event || !data) continue;
+      if (event === 'progress') {
+        const msg = JSON.parse(data);
+        if (msg.line) onLine(msg.line);
+      } else if (event === 'error') {
+        throw new Error(JSON.parse(data).message || '配置应用失败');
+      } else if (event === 'done') {
+        return JSON.parse(data);
+      }
+    }
+  }
+  throw new Error('连接意外结束，未收到完成帧');
+}
+
+function splitLines(text) {
+  return text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+}
+
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  ta.remove();
 }
 
 // ========== 新增 / 编辑表单 ==========
@@ -397,6 +689,20 @@ function nodeForm(node) {
       result.innerHTML = `<div style="margin-top:10px;color:var(--red)">✗ ${escapeHTML(err.message)}</div>`;
     }
   };
+  foot.querySelector('[data-act="preflight"]').onclick = () => {
+    const payload = collectPayload();
+    if (payload.mode !== 'ssh') {
+      toast('预检诊断仅支持 SSH 接入节点', 'error');
+      return;
+    }
+    // 编辑态密钥字段留空表示沿用已存值，此时改用已保存节点的预检接口。
+    const reuseSaved = isEdit && !payload.ssh_password && !payload.ssh_key;
+    openDiagnostics({
+      title: reuseSaved ? '节点预检诊断（沿用已保存密钥）' : '节点预检诊断（未保存配置）',
+      node: null,
+      load: () => (reuseSaved ? api.get(`/nodes/${node.id}/preflight`) : api.post('/nodes/preflight', payload)),
+    });
+  };
   foot.querySelector('[data-act="save"]').onclick = async () => {
     try {
       if (isEdit) await api.put(`/nodes/${node.id}`, collectPayload());
@@ -418,6 +724,7 @@ function footerButtons() {
   div.style.gap = '10px';
   div.innerHTML = `
     <button class="btn" data-act="test">连通测试</button>
+    <button class="btn" data-act="preflight">预检诊断</button>
     <button class="btn" data-act="cancel">取消</button>
     <button class="btn btn-primary" data-act="save">保存</button>`;
   return div;

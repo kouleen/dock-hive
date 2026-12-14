@@ -108,7 +108,7 @@ export function renderAlertCenter(el) {
     box.innerHTML = `
       <table class="data">
         <thead><tr>
-          <th>时间</th><th>级别</th><th>状态</th><th>节点</th><th>容器</th>
+          <th>触发时间</th><th>恢复时间</th><th>级别</th><th>状态</th><th>节点</th><th>容器</th>
           <th>指标</th><th>观测值</th><th>阈值</th><th>通道</th><th>消息</th>
         </tr></thead>
         <tbody>
@@ -121,7 +121,8 @@ export function renderAlertCenter(el) {
               : '<span class="muted">-</span>';
             return `
             <tr>
-              <td data-label="时间" class="nowrap">${escapeHTML(formatTime(ev.fired_at))}</td>
+              <td data-label="触发时间" class="nowrap">${escapeHTML(formatTime(ev.fired_at))}</td>
+              <td data-label="恢复时间" class="nowrap">${ev.resolved_at ? escapeHTML(formatTime(ev.resolved_at)) : '<span class="muted">-</span>'}</td>
               <td data-label="级别">${severityBadge(ev.severity)}</td>
               <td data-label="状态"><span class="badge ${ev.status === 'firing' ? 'offline' : 'online'}">${escapeHTML(STATUS_LABELS[ev.status] || ev.status)}</span></td>
               <td data-label="节点">${escapeHTML(ev.node_name || nodeName(ev.node_id))}</td>

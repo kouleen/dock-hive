@@ -56,6 +56,12 @@ func (h *Handler) NewRouter() (*gin.Engine, error) {
 		secured.DELETE("/nodes/:id", h.requirePermission(auth.PermNodeManage), h.deleteNode)
 		secured.POST("/nodes/test", h.requirePermission(auth.PermNodeManage), h.testNode)
 		secured.POST("/nodes/:id/test", h.requirePermission(auth.PermNodeView), h.testSavedNode)
+		// 节点预检诊断：支持未保存表单配置与已保存节点，区分「网络不通/认证失败/Docker 未安装」。
+		secured.POST("/nodes/preflight", h.requirePermission(auth.PermNodeManage), h.preflightNode)
+		secured.GET("/nodes/:id/preflight", h.requirePermission(auth.PermNodeView), h.preflightSavedNode)
+		// Docker daemon 配置管理：仅 SSH 节点，处理器内再要求 admin（daemon.json/代理/重启）。
+		secured.GET("/nodes/:id/daemon-config", h.requirePermission(auth.PermNodeManage), h.getDaemonConfig)
+		secured.POST("/nodes/:id/daemon-config", h.requirePermission(auth.PermNodeManage), h.applyDaemonConfig)
 		secured.GET("/nodes/:id/detail", h.requirePermission(auth.PermNodeView), h.nodeDetail)
 		secured.GET("/nodes/:id/stats", h.requirePermission(auth.PermNodeView), h.nodeStats)
 		secured.GET("/nodes/:id/sampling", h.requirePermission(auth.PermNodeView), h.samplingSnapshot)

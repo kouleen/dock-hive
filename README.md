@@ -171,6 +171,16 @@ go build -o dock-hive ./main.go
 - 请求 DTO（`NodeInput`）与持久化模型（`Node`）分离：`Node` 的敏感字段是 `json:"-"`（双向忽略），不能直接用于绑定请求，否则前端传入的凭证会被静默丢弃。
 - SSH 模式调大了隧道内连接池（每主机 16 条 idle、上限 32），减少批量采样时反复 open channel 的开销。
 
+### 节点预检诊断与 daemon 配置管理（`internal/service/node_preflight.go`、`internal/service/node_daemon.go`、`internal/api/node_maintenance_handler.go`）
+
+只支持 SSH 节点（本机/TCP/TLS 没有主机命令通道，入口在卡片上直接隐藏）。新增两条能力，解决「新节点没装 Docker 时连通测试只报一句笼统错误」：
+
+- **预检诊断**：`POST /nodes/preflight`（表单里未保存的配置，挂 `node:manage`）与 `GET /nodes/:id/preflight`（已保存节点，挂 `node:view`）。先用一次独立 TCP 拨号判定网络可达性，再用 `Manager.DialSSH` 建一次性 SSH 连接（不写客户端缓存，避免污染按节点 ID 缓存的连接池），失败按错误文本归类为 `network`/`auth`/`host_key`/`ssh_failed`；连通后单会话执行批量采集脚本，一次性拿到 `/etc/os-release`、内核/架构、`id -u`、`sudo -n true`、systemd、`command -v docker/dockerd`、`systemctl is-active docker`、socket 存在/可读写、daemon.json 与代理 drop-in（base64 单行传输）、snap docker、podman-docker、SELinux、firewalld。结论收敛为 `ready`/`docker_missing`/`docker_stopped`/`socket_missing`/`permission` 等枚举 + 中文 `summary`，前端渲染成诊断卡片。
+- **安装指引（不代跑）**：`docker_missing` 时按包管理器（apk / apt / dnf-yum）生成带 `sudo` 前缀的安装命令（官方脚本 + `--mirror Aliyun`），前端提供代理输入框（生成 `export http_proxy/https_proxy` 前缀）、复制按钮与「重新检测」；面板不自动安装 Docker。
+- **daemon 配置管理**：`GET /nodes/:id/daemon-config` 返回 daemon.json 原文与解析结果、`registry-mirrors`、其余保留键、代理 drop-in 原文与三项代理值、Docker 版本、运行中容器数（重启影响提示）、`can_manage` 与不可写原因。`POST /nodes/:id/daemon-config` 以 SSE 逐行回显（`progress`/`done`/`error`，与镜像拉取、compose 流同协议），**仅 admin**（`node:manage` 之外再加 `isAdmin` 双重校验）。
+- **写入语义**：只替换 `registry-mirrors`（`nil` 不改、空数组删除）并写代理 systemd drop-in（三项全空则移除），daemon.json 的其它键原样保留（解析用 `json.Decoder.UseNumber`，未改动的数值键不会变成科学计数法）；现有文件不是合法 JSON 时直接拒绝覆盖并在弹窗回显解析错误。
+- **安全与回滚**：写入前备份为 `daemon.json.bak.<ts>`（drop-in 同样备份），文件内容用 base64 经 `tee` 落盘以规避远端 shell 转义；随后 `daemon-reload`，勾选重启时执行 `restart docker` 并轮询 `is-active` + `docker info` 探活，任一环节失败自动恢复备份/删除新建文件并重启回原状；成功后 `Manager.Invalidate` 丢弃旧 socket 连接。写 `/etc` 要求 root 或**免密** sudo，面板不接收、不存储 sudo 密码。操作写 `node.daemon_config` 审计（只记是否配置代理与是否重启，不记代理值）。
+
 ---
 
 ## 七、资源管理要点
@@ -249,7 +259,7 @@ go build -o dock-hive ./main.go
 - **容器规则的目标匹配**：`StatsBatch` 产出的 map 以容器完整 ID 为键、可读名称挂在 value 上，规则表单里的 `container_match` 填的是容器名；引擎通过纯函数 `findContainerStats` 按「完整 ID → 容器名 → 12 位短 ID」顺序定位目标，阈值规则与 exited 规则共用同一匹配。若直接用名字索引 ID-keyed map 会恒为 nil：阈值规则静默永不 fire、exited 规则反向误报持续缺失，两类故障都被该匹配层一并消除。
 - **重启基准重建**：进程启动时从库内未 resolve 的 firing 事件还原状态，重启后只补发后续 resolve，不重复 fire 通知。
 - **三通道通知**：`in_panel`（落库 + SSE `alert` 事件，默认始终可达）、`email`（复用 SMTP 邮件器，收件人取 `DOCKHIVE_ALERT_EMAIL_TO`，为空回退启用中 admin）、`webhook`（POST JSON，5s 超时、最多 3 次指数退避重试；目标地址优先取规则级 `webhook_url`，空白回退全局 `DOCKHIVE_ALERT_WEBHOOK_URL`，两者皆空记通道失败）；通道之间失败隔离，成功/失败通道分别写入事件，通知 panic 有 recover 兜底，不会击穿引擎 goroutine。规则级地址只在进程内随事件瞬态传递（`gorm:"-"`），不写入 `alert_events`。
-- **事件查询**：`GET /alerts` 分页（默认 20、上限 200）支持 `status`/`severity` 过滤，非 admin 强制 `node_id IN scope`，空 scope 返回空页。
+- **事件查询**：`GET /alerts` 分页（默认 20、上限 200）支持 `status`/`severity` 过滤，非 admin 强制 `node_id IN scope`，空 scope 返回空页。事件同时返回 `fired_at` 与 `resolved_at`，告警中心表格分列「触发时间」与「恢复时间」（触发中记录的恢复时间显示 `-`），移动端卡片同步展示两列。
 - **非目标**：当前不做人工 ack/认领、告警静默期计划与通知模板定制；告警规则删除后历史事件保留（规则名是快照），只是不再评估。
 
 ---
