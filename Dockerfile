@@ -1,4 +1,4 @@
-FROM kouleen/golang:1.26 AS builder
+FROM golang:1.26 AS builder
 # 设置工作目录
 WORKDIR /app
 # 复制 go.mod 和 go.sum 文件，提前下载依赖
